@@ -1,66 +1,35 @@
 #!/usr/bin/env python3
+"""
+Report exact duplicate records across the configured INPX catalogs.
+
+Reads the INPX file list from bot.conf exactly like the bot does, decodes
+records the same way, and keys duplicates by a digest of the full field
+list (same detection as comparing tuples, far less memory).
+"""
+from __future__ import annotations
+
+import hashlib
 import os
+import sys
 import zipfile
 
-# Adjust this list or read it from bot.conf like in your bot
-INPX_FILES = [
-    "/path/to/your1.inpx",
-    "/path/to/your2.inpx",
-]
+import inpx_common
 
-SEPARATORS = ("\x04", "\t", ";", "|")
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
 
-def split_record(line: str):
-    line = line.rstrip("\r\n")
-    for sep in SEPARATORS:
-        if sep in line:
-            return sep, line.split(sep)
-    return None, None
+def check_duplicates() -> int:
+    config_path = os.path.join(BASE_DIR, "bot.conf")
+    try:
+        inpx_files = inpx_common.load_inpx_files_from_bot_conf(config_path)
+    except ValueError as e:
+        print(f"Configuration error: {e}")
+        return 1
 
-
-def parse_inpx_record(line: str):
-    _, parts = split_record(line)
-    if parts is None or len(parts) < 13:
-        return None
-
-    author = parts[0].strip()
-    title = parts[2].strip()
-    filename = parts[5].strip()
-    lib_id = parts[7].strip()
-    ext = parts[9].strip()
-    container_relpath = parts[12].strip()
-
-    if not filename or not ext or not container_relpath:
-        return None
-
-    ext_clean = ext.lstrip(".")
-    if not ext_clean:
-        return None
-
-    lower_fname = filename.lower()
-    lower_suffix = "." + ext_clean.lower()
-    if not lower_fname.endswith(lower_suffix):
-        inner_book_name = f"{filename}.{ext_clean}"
-    else:
-        inner_book_name = filename
-
-    return {
-        "author": author,
-        "title": title,
-        "lib_id": lib_id,
-        "container_relpath": container_relpath,
-        "inner_book_name": inner_book_name,
-        "ext": ext,
-        "fields": parts,
-    }
-
-
-def check_duplicates():
-    seen = {}
+    seen: dict[str, tuple[str, str, int]] = {}
     dup_count = 0
 
-    for inpx_path in INPX_FILES:
+    for inpx_path in inpx_files:
         if not os.path.isfile(inpx_path):
             print(f"INPX not found: {inpx_path}")
             continue
@@ -68,35 +37,49 @@ def check_duplicates():
         print(f"Scanning {inpx_path}...")
         with zipfile.ZipFile(inpx_path, "r") as zf:
             for inner_name in zf.namelist():
+                if (
+                    os.path.basename(inner_name)
+                    in inpx_common.INPX_METADATA_BASENAMES
+                ):
+                    continue
                 with zf.open(inner_name, "r") as f:
                     for lineno, raw_line in enumerate(f, start=1):
-                        try:
-                            line = raw_line.decode("utf-8", errors="ignore")
-                        except Exception:
-                            continue
-                        line = line.strip()
-                        if not line:
+                        line = inpx_common.decode_inpx_bytes(raw_line)
+                        if not line.strip():
                             continue
 
-                        parsed = parse_inpx_record(line)
+                        parsed = inpx_common.parse_inpx_record(line)
                         if not parsed:
                             continue
 
-                        # Key by full fields tuple to detect exact duplicates
-                        key = tuple(parsed["fields"])
+                        # Digest of the full field list: identical duplicate
+                        # detection to a tuple key, with ~10x less memory.
+                        digest = hashlib.sha1(
+                            "\x04".join(parsed["fields"]).encode(
+                                "utf-8", errors="replace"
+                            ),
+                            usedforsecurity=False,
+                        ).hexdigest()
                         where = (inpx_path, inner_name, lineno)
 
-                        if key in seen:
-                            first_where = seen[key]
+                        if digest in seen:
+                            first_where = seen[digest]
                             dup_count += 1
                             print("DUPLICATE RECORD:")
-                            print(f"  First: {first_where[0]} -> {first_where[1]} (line {first_where[2]})")
-                            print(f"  Again: {where[0]} -> {where[1]} (line {where[2]})")
+                            print(
+                                f"  First: {first_where[0]} -> "
+                                f"{first_where[1]} (line {first_where[2]})"
+                            )
+                            print(
+                                f"  Again: {where[0]} -> "
+                                f"{where[1]} (line {where[2]})"
+                            )
                         else:
-                            seen[key] = where
+                            seen[digest] = where
 
     print(f"Total exact duplicate records: {dup_count}")
+    return 0
 
 
 if __name__ == "__main__":
-    check_duplicates()
+    sys.exit(check_duplicates())

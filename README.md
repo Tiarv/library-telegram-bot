@@ -17,6 +17,7 @@ Another telegram bot that provides interface to INPX-based libraries
 
 ### Prerequisites
 ```
+python3 >= 3.10
 calibre - "ebook-convert" needed for format conversion (e.g. fb2 > epub)
 feel free to skip it if you do not want server side conversions
 ```
@@ -28,12 +29,14 @@ feel free to skip it if you do not want server side conversions
 $ python3 -m venv venv
 $ source venv/bin/activate
 $ pip install --upgrade pip
-$ pip install python-telegram-bot
-$ git clone https://github.com/Tiarv/library-telegram-bot.git
+$ pip install -r requirements.txt
+# clone into the exact directory the systemd units expect
+$ git clone https://github.com/Tiarv/library-telegram-bot.git library-telegram-bot.git
 $ cd library-telegram-bot.git
 # populate bot.conf with your credentials
+# NOTE: the real bot.conf holds your bot token - never commit or share it
 $ vim bot.conf
-$ chmod 0400 bot.*
+$ chmod 0400 bot.conf
 $ python3 ./generate_catalog.py
 $ ^D
 # cp /home/library/library-telegram-bot.git/etc/systemd/system/* /etc/systemd/system/

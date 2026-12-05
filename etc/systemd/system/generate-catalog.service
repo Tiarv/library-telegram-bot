@@ -5,11 +5,32 @@ Description=Generate INPX catalog CSV parts
 Type=oneshot
 User=library
 Group=library
-WorkingDirectory=/home/library
+WorkingDirectory=/home/library/library-telegram-bot.git
 
 # Run the generator with the venv Python
 ExecStart=/home/library/venv/bin/python /home/library/library-telegram-bot.git/generate_catalog.py
 
-# Optional, but nice for logs
+# Same sandboxing as the bot service
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/home/library/library-telegram-bot.git/cache
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+PrivateDevices=yes
+PrivateTmp=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictNamespaces=yes
+RestrictAddressFamilies=AF_UNIX AF_INET
+MemoryHigh=768M
+MemoryMax=1G
+
+# Log to the journal
 StandardOutput=journal
 StandardError=journal

@@ -1,7 +1,12 @@
 #!/usr/bin/env python3
+from __future__ import annotations
+
 import os
+import re
 import logging
 import configparser
+import time
+from collections import OrderedDict
 from pathlib import Path
 import zipfile
 import asyncio
@@ -12,6 +17,7 @@ import json
 import hashlib
 import threading
 
+import inpx_common
 from telegram.error import TelegramError
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, BotCommand
 from telegram.constants import ParseMode
@@ -34,6 +40,7 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 
 KNOWN_COMMANDS = {
     "start",
+    "help",
     "lookup", "look", "search", "find", "l", "s", "f",
     "pick", "get", "p", "g",
     "info",
@@ -48,20 +55,29 @@ BOT_TOKEN: str | None = None
 BOT_USERNAME: str | None = None
 
 # Cache of last search results per (chat_id, user_id)
-# key: (chat_id, user_id) -> list of match dicts
-MATCH_CACHE: dict[tuple[int, int], list[dict]] = {}
-INPX_FIELD_NAMES_CACHE: dict[str, list[str] | None] = {}
-INPX_FIELD_NAMES_CACHE_LOCK = threading.Lock()
+# key: (chat_id, user_id) -> (list of match dicts, search_was_truncated)
+MATCH_CACHE: dict[tuple[int, int], tuple[list[dict], bool]] = {}
 
 CACHE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cache")
 CATALOG_META_PATH = os.path.join(CACHE_DIR, "catalog_meta.json")
 
 SEARCH_CACHE_PATH = os.path.join(CACHE_DIR, "search_cache.json")
 
-# Global search cache: shared between all chats, keyed by (normalized pattern, max_matches)
-SEARCH_CACHE: dict[str, dict] = {}
+# Global search cache: shared between all chats, keyed by a hash of the
+# normalized query. Bounded by MAX_SEARCH_CACHE_ENTRIES / _BYTES with
+# oldest-first eviction.
+SEARCH_CACHE: OrderedDict[str, dict] = OrderedDict()
 SEARCH_CACHE_GENERATION: str | None = None
 SEARCH_CACHE_LOCK = threading.Lock()
+_SEARCH_CACHE_SIZES: dict[str, int] = {}
+_SEARCH_CACHE_DIRTY = False
+_SEARCH_CACHE_LAST_SAVE = 0.0
+
+# Persistent search cache: on-disk schema and bounds
+SEARCH_CACHE_SCHEMA = 2
+MAX_SEARCH_CACHE_ENTRIES = 128
+MAX_SEARCH_CACHE_BYTES = 96 * 1024 * 1024
+SEARCH_CACHE_MIN_SAVE_INTERVAL_SECONDS = 30.0
 
 MAX_MATCH_COLLECT = 9999
 MAX_MATCH_DISPLAY = 9999
@@ -75,7 +91,17 @@ CAPTION_HARD_LIMIT = 1024
 CHECK_CONFIRM_THRESHOLD = 20
 SEARCH_RESULTS_MESSAGE_DELAY_SECONDS = 2.0
 
-SEPARATORS = ("\x04",)
+# Prefix prepended to follow-up chunks of long messages.
+CONTINUATION_PREFIX = "…продолжение…\n\n"
+
+# Allowed /get target formats: a short alphanumeric word. The value ends
+# up in a temp-file suffix and in a Telegram caption, so anything else is
+# rejected outright.
+TARGET_FORMAT_RE = re.compile(r"^[a-z0-9]{1,12}$")
+EBOOK_CONVERT_TIMEOUT_SECONDS = 300
+
+# Telegram bots cannot upload documents larger than 50 MB.
+TELEGRAM_DOC_LIMIT_BYTES = 50 * 1024 * 1024
 
 
 def format_mb(bytes_size: int) -> str:
@@ -88,24 +114,41 @@ def format_mb(bytes_size: int) -> str:
 
 def get_book_size_for_match(match: dict) -> int | None:
     """
-    Use extract_book_for_match to get a temp file and return its size in bytes.
-    The temp file is deleted afterwards.
+    Return the extracted (decompressed) size of the book in bytes, or
+    None if the book cannot be located or read. Streams the member in
+    chunks instead of materialising the whole book in memory or on disk.
     """
-    tmp_book_path, _ = extract_book_for_match(match)
-    if not tmp_book_path:
+    container_path = inpx_common.resolve_container_path(
+        match["inpx_path"], match["container_relpath"]
+    )
+    if not container_path:
         return None
 
     try:
-        size_bytes = os.path.getsize(tmp_book_path)
-    except OSError:
-        size_bytes = None
-    finally:
-        try:
-            os.remove(tmp_book_path)
-        except OSError:
-            pass
-
-    return size_bytes
+        with zipfile.ZipFile(container_path, "r") as cf:
+            member_name = inpx_common.locate_book_member(
+                cf, match["inner_book_name"]
+            )
+            if not member_name:
+                return None
+            with cf.open(member_name, "r") as src:
+                return inpx_common.copy_member_stream(src)
+    except inpx_common.ExtractTooLargeError:
+        logger.warning(
+            "Book %s in %s exceeds the extraction limit of %d bytes",
+            match.get("inner_book_name"),
+            container_path,
+            inpx_common.MAX_EXTRACT_BYTES,
+        )
+        return None
+    except Exception as e:
+        logger.warning(
+            "Failed to measure book %s in %s: %s",
+            match.get("inner_book_name"),
+            container_path,
+            e,
+        )
+        return None
 
 
 def build_safe_caption(prefix: str, match: dict) -> str:
@@ -114,7 +157,9 @@ def build_safe_caption(prefix: str, match: dict) -> str:
       - prefix (e.g. 'found' or 'found (converted to EPUB)')
       - author, title, id, ext
 
-    It trims very long fields so the final caption stays under MAX_CAPTION_LEN.
+    The returned caption is guaranteed to fit MAX_CAPTION_LEN (and thus
+    Telegram's 1024-character caption limit): every component is trimmed
+    and the final result is hard-bounded.
     """
     author = (match.get("author") or "").strip()
     title = (match.get("title") or "").strip()
@@ -126,30 +171,24 @@ def build_safe_caption(prefix: str, match: dict) -> str:
         return s[: max_len - 1] + "…"
 
     # Reasonable per-field limits
-    author = shorten(author, 1500)
-    title = shorten(title, 1500)
+    author = shorten(author, 400)
+    title = shorten(title, 400)
+    ext = shorten(ext, 48)
 
-    caption = f"{prefix}\n(author: {author}, title: {title}, ext: {ext})"
+    candidates = (
+        f"{prefix}\n(author: {author}, title: {title}, ext: {ext})",
+        f"{prefix}\n(title: {title}, ext: {ext})",
+        f"{prefix}\n(ext: {ext})",
+        prefix,
+    )
 
-    if len(caption) > MAX_CAPTION_LEN:
-        caption = f"{prefix}\n(title: {title}, ext: {ext})"
+    for caption in candidates:
+        if len(caption) <= MAX_CAPTION_LEN:
+            return caption
 
-        if len(caption) > MAX_CAPTION_LEN:
-            caption = f"{prefix}\n(ext: {ext})"
-
-    return caption
-
-
-def split_record(line: str):
-    """
-    Try to detect a separator and split the line.
-    Returns (sep, parts) or (None, None) if no separator found.
-    """
-    line = line.rstrip("\r\n")
-    for sep in SEPARATORS:
-        if sep in line:
-            return sep, line.split(sep)
-    return None, None
+    # Ultimate guarantee (only reachable with an absurdly small
+    # MAX_CAPTION_LEN or a gigantic prefix).
+    return shorten(prefix, max(1, MAX_CAPTION_LEN - 1))
 
 
 def load_config() -> None:
@@ -191,28 +230,19 @@ def load_config() -> None:
         try:
             ids.append(int(part))
         except ValueError:
-            raise RuntimeError(f"Invalid user id in allowed_user_ids: {part!r}")
+            raise RuntimeError(f"Invalid user id in allowed_user_ids: {part!r}") from None
+
+    if not ids:
+        raise RuntimeError("allowed_user_ids does not contain a single valid user id")
 
     ALLOWED_USER_IDS = set(ids)
 
-    # INPX files: comma-separated, optional quotes, can contain spaces
-    raw_inpx = section.get("inpx_files", "").strip()
-    files: list[str] = []
-    if raw_inpx:
-        for part in raw_inpx.split(","):
-            part = part.strip()
-            if not part:
-                continue
-
-            # Strip optional surrounding quotes
-            if (part.startswith('"') and part.endswith('"')) or (
-                part.startswith("'") and part.endswith("'")
-            ):
-                part = part[1:-1].strip()
-
-            if part:
-                files.append(part)
-
+    # INPX files: parsed by the shared module so that bot.py,
+    # generate_catalog.py and dupe-checker.py always agree on the file set.
+    raw_inpx = section.get("inpx_files", "")
+    files = inpx_common.load_inpx_files(raw_inpx)
+    if not files:
+        raise RuntimeError("inpx_files is missing or empty in [bot] section")
     INPX_FILES = files
 
     # Optional tunable parameters (override defaults if present)
@@ -223,37 +253,12 @@ def load_config() -> None:
         MAX_MATCH_DISPLAY = section.getint(
             "max_match_display", fallback=MAX_MATCH_DISPLAY
         )
-
         raw_msg_len = section.getint(
             "telegram_max_message_len", fallback=TELEGRAM_MAX_MESSAGE_LEN
         )
-        # Guardrail: never let this exceed Telegram's hard limit
-        if raw_msg_len > TELEGRAM_HARD_LIMIT:
-            logger.warning(
-                "telegram_max_message_len=%d is above TELEGRAM_HARD_LIMIT=%d; "
-                "clamping to hard limit.",
-                raw_msg_len,
-                TELEGRAM_HARD_LIMIT,
-            )
-            TELEGRAM_MAX_MESSAGE_LEN = TELEGRAM_HARD_LIMIT
-        else:
-            TELEGRAM_MAX_MESSAGE_LEN = raw_msg_len
-
         raw_caption_len = section.getint(
             "max_caption_len", fallback=MAX_CAPTION_LEN
         )
-        
-        if raw_caption_len > CAPTION_HARD_LIMIT:
-            logger.warning(
-                "max_caption_len=%d is above CAPTION_HARD_LIMIT=%d; "
-                "clamping to hard limit.",
-                raw_caption_len,
-                CAPTION_HARD_LIMIT,
-            )
-            MAX_CAPTION_LEN = CAPTION_HARD_LIMIT
-        else:
-            MAX_CAPTION_LEN = raw_caption_len
-
         CHECK_CONFIRM_THRESHOLD = section.getint(
             "check_confirm_threshold", fallback=CHECK_CONFIRM_THRESHOLD
         )
@@ -263,295 +268,58 @@ def load_config() -> None:
         )
     except ValueError as e:
         raise RuntimeError(f"Invalid numeric value in [bot] section: {e}") from e
-    
+
+    # Guardrails: reject configurations that cannot work at runtime
+    # (Telegram hard limits are 4096 chars per message, 1024 per caption).
+    if not 500 <= raw_msg_len <= TELEGRAM_HARD_LIMIT:
+        raise RuntimeError(
+            f"telegram_max_message_len must be between 500 and "
+            f"{TELEGRAM_HARD_LIMIT} (got {raw_msg_len})"
+        )
+    TELEGRAM_MAX_MESSAGE_LEN = raw_msg_len
+
+    if not 200 <= raw_caption_len <= CAPTION_HARD_LIMIT:
+        raise RuntimeError(
+            f"max_caption_len must be between 200 and {CAPTION_HARD_LIMIT} "
+            f"(got {raw_caption_len})"
+        )
+    MAX_CAPTION_LEN = raw_caption_len
+
+    if not 1 <= MAX_MATCH_COLLECT <= 100_000:
+        raise RuntimeError(
+            f"max_match_collect must be between 1 and 100000 (got {MAX_MATCH_COLLECT})"
+        )
+    if not 1 <= MAX_MATCH_DISPLAY <= 100_000:
+        raise RuntimeError(
+            f"max_match_display must be between 1 and 100000 (got {MAX_MATCH_DISPLAY})"
+        )
+    if CHECK_CONFIRM_THRESHOLD < 1:
+        raise RuntimeError(
+            f"check_confirm_threshold must be >= 1 (got {CHECK_CONFIRM_THRESHOLD})"
+        )
+    if SEARCH_RESULTS_MESSAGE_DELAY_SECONDS < 0:
+        raise RuntimeError(
+            "search_results_message_delay_seconds must be >= 0 "
+            f"(got {SEARCH_RESULTS_MESSAGE_DELAY_SECONDS})"
+        )
+
     logger.info(
         "Config loaded: %d allowed users, %d INPX files",
         len(ALLOWED_USER_IDS),
         len(INPX_FILES),
     )
-    
+
 
 def _read_inpx_field_names(inpx_path: str) -> list[str] | None:
     """
-    Try to read structure.info from the given INPX archive and return
-    a list of field names (in order). Returns None if not present or
-    cannot be parsed.
+    Field names for display: structure.info names via the shared module,
+    with empty positions replaced by 'Field N' placeholders.
     """
-    # Fast path: cached? (protected by lock)
-    with INPX_FIELD_NAMES_CACHE_LOCK:
-        if inpx_path in INPX_FIELD_NAMES_CACHE:
-            return INPX_FIELD_NAMES_CACHE[inpx_path]
-
-    names: list[str] | None = None
-
-    try:
-        with zipfile.ZipFile(inpx_path, "r") as zf:
-            struct_name: str | None = None
-            for name in zf.namelist():
-                if name.lower().endswith("structure.info"):
-                    struct_name = name
-                    break
-
-            if not struct_name:
-                names = None
-            else:
-                try:
-                    raw = zf.read(struct_name)
-                except Exception as e:
-                    logger.warning(
-                        "Failed to read structure.info from %s: %s",
-                        inpx_path,
-                        e,
-                    )
-                    names = None
-                else:
-                    text: str | None = None
-                    for enc in ("utf-8", "cp1251"):
-                        try:
-                            text = raw.decode(enc)
-                            break
-                        except UnicodeDecodeError:
-                            continue
-
-                    if text is None:
-                        logger.warning(
-                            "Failed to decode structure.info in %s as utf-8 or cp1251",
-                            inpx_path,
-                        )
-                        names = None
-                    else:
-                        header_line: str | None = None
-                        for line in text.splitlines():
-                            line = line.strip()
-                            if not line:
-                                continue
-                            if line.startswith("#") or line.startswith(";") or line.startswith("//"):
-                                continue
-                            header_line = line
-                            break
-
-                    if text is None:
-                        logger.warning(
-                            "Failed to decode structure.info in %s as utf-8 or cp1251",
-                            inpx_path,
-                        )
-                        names = None
-                    else:
-                        header_line: str | None = None
-                        for line in text.splitlines():
-                            line = line.strip()
-                            if not line:
-                                continue
-                            if line.startswith("#") or line.startswith(";") or line.startswith("//"):
-                                continue
-                            header_line = line
-                            break
-
-                        if not header_line:
-                            names = None
-                        else:
-                            # structure.info uses ';' as field separator
-                            if ";" not in header_line:
-                                logger.warning(
-                                    "structure.info in %s does not contain ';' separator; "
-                                    "field names will not be available",
-                                    inpx_path,
-                                )
-                                INPX_FIELD_NAMES_CACHE[inpx_path] = None
-                                return None
-
-                            sep = ";"
-
-                            # Preserve original casing but strip whitespace
-                            parts_raw = [p.strip() for p in header_line.split(sep)]
-                            if not any(parts_raw):
-                                names = None
-                            else:
-                                names = [
-                                    p if p else f"Field {i + 1}"
-                                    for i, p in enumerate(parts_raw)
-                                ]
-    except Exception as e:
-        logger.warning(
-            "Failed to parse structure.info from %s: %s",
-            inpx_path,
-            e,
-        )
-        names = None
-
-    # Store result under lock (including None)
-    with INPX_FIELD_NAMES_CACHE_LOCK:
-        INPX_FIELD_NAMES_CACHE[inpx_path] = names
-
-    return names
-
-
-def parse_inpx_record(line: str) -> dict | None:
-    """
-    Fixed schema:
-
-      1: author(s)
-      3: title
-      6: filename (no ext)
-      8: library id
-      10: extension
-      13: container path
-
-    Returns dict with:
-      {
-        "author": str,
-        "title": str,
-        "lib_id": str,
-        "container_relpath": str,
-        "inner_book_name": str,
-        "ext": str,
-        "fields": list[str],
-      }
-    or None on failure.
-    """
-    _, parts = split_record(line)
-    if parts is None:
+    raw_names = inpx_common.read_inpx_field_names(inpx_path)
+    if raw_names is None:
         return None
+    return [name if name else f"Field {i + 1}" for i, name in enumerate(raw_names)]
 
-    # Need at least 13 fields (1-based -> index 12)
-    if len(parts) < 13:
-        return None
-
-    # Fixed positions (0-based indices)
-    author = parts[0].strip()              # field 1
-    title = parts[2].strip()               # field 3
-    filename = parts[5].strip()            # field 6
-    lib_id = parts[7].strip()              # field 8
-    ext = parts[9].strip()                 # field 10
-    container_relpath = parts[12].strip()  # field 13
-
-    if not filename or not ext or not container_relpath:
-        return None
-
-    # Normalize ext and build inner_book_name
-    ext_clean = ext.lstrip(".")
-    if not ext_clean:
-        return None
-
-    lower_fname = filename.lower()
-    lower_suffix = "." + ext_clean.lower()
-    if not lower_fname.endswith(lower_suffix):
-        inner_book_name = f"{filename}.{ext_clean}"
-    else:
-        inner_book_name = filename
-
-    return {
-        "author": author,
-        "title": title,
-        "lib_id": lib_id,
-        "container_relpath": container_relpath,
-        "inner_book_name": inner_book_name,
-        "ext": ext,
-        "fields": parts,  # full raw fields for /info
-    }
-
-
-def resolve_container_path(inpx_path: str, relpath: str) -> str | None:
-    """
-    Given an INPX file path and a relative container path from a record, try to resolve
-    the real container path:
-
-    1) <inpx_dir>/<relpath>
-    2) <parent_of_inpx_dir>/<relpath>
-
-    Returns absolute path if the file exists, otherwise None.
-    Does NOT scan the filesystem recursively.
-    """
-    inpx_abs = os.path.abspath(inpx_path)
-    inpx_dir = os.path.dirname(inpx_abs)
-    parent_dir = os.path.dirname(inpx_dir)
-
-    relpath_clean = relpath.lstrip("/\\")
-
-    candidates: list[str] = []
-
-    candidates.append(os.path.abspath(os.path.join(inpx_dir, relpath_clean)))
-
-    if parent_dir and parent_dir != inpx_dir:
-        candidates.append(os.path.abspath(os.path.join(parent_dir, relpath_clean)))
-
-    for candidate in candidates:
-        if os.path.isfile(candidate):
-            return candidate
-
-    return None
-
-
-def _check_deleted_and_maybe_parse(
-    inpx_path: str,
-    line: str,
-    line_stripped: str,
-    del_index: int | None,
-) -> tuple[bool, dict | None]:
-    """
-    Deletion logic for a single INPX record line.
-
-    Returns (is_deleted, parsed_record_or_none).
-
-    - If del_index is not None:
-        * Interpret parts[del_index] == "1" as a logical delete and skip.
-    - If del_index is None (no structure.info / no DEL field):
-        * Heuristic:
-            1) Check field #9 (1-based; index 8). If it's "1":
-                 - parse record, resolve container path, and if the book file
-                   cannot be resolved -> treat as deleted.
-            2) Otherwise, check the last field. If it's "1":
-                 - same existence check.
-        * We only skip if the flag is "1" AND the underlying file cannot be
-          resolved. If file exists, we keep the record.
-    """
-    # We always need to be able to split the line into fields
-    sep, parts = split_record(line_stripped)
-    if parts is None:
-        # Malformed line -> behave like "unusable record"
-        return True, None
-
-    # --- Case 1: proper DEL field from structure.info ---
-    if del_index is not None:
-        if len(parts) > del_index and parts[del_index].strip() == "1":
-            # Catalog explicitly says this record is deleted
-            return True, None
-        # Not marked as deleted
-        return False, None
-
-    # --- Case 2: no structure.info / no DEL field: heuristic ---
-    candidate_idx: int | None = None
-
-    # 1-based field 9 -> index 8
-    CANDIDATE_9TH = 8
-    if len(parts) > CANDIDATE_9TH and parts[CANDIDATE_9TH].strip() == "1":
-        candidate_idx = CANDIDATE_9TH
-    else:
-        # If 9th is not "1" (or doesn't exist), try last field
-        last_idx = len(parts) - 1
-        if last_idx >= 0 and parts[last_idx].strip() == "1":
-            candidate_idx = last_idx
-
-    if candidate_idx is None:
-        # No candidate DEL bit we recognize -> keep record
-        return False, None
-
-    # We saw a "1" in a candidate DEL field – verify by checking book file existence
-    parsed = parse_inpx_record(line)
-    if not parsed:
-        # Malformed record with DEL-like flag -> treat as deleted
-        return True, None
-
-    container_relpath = parsed["container_relpath"]
-    container_abs = resolve_container_path(inpx_path, container_relpath)
-
-    if not container_abs:
-        # Flag is 1 and book file cannot be found -> treat as deleted
-        return True, None
-
-    # File exists, so ignore the flag; reuse parsed
-    return False, parsed
-    
 
 def search_in_inpx_records(pattern: str, max_collect: int = 100):
     """
@@ -561,23 +329,20 @@ def search_in_inpx_records(pattern: str, max_collect: int = 100):
         all of them must be present.
     - Words prefixed with '-' form a NOT filter:
         none of them may be present.
+    - Lines are decoded as utf-8 with a cp1251 fallback (see
+      inpx_common.decode_inpx_bytes), so Cyrillic catalogs work.
 
-    Examples:
-      "lem epub"       -> line must contain "lem" AND "epub"
-      "lem epub -fb2"  -> line must contain "lem" AND "epub"
-                          and must NOT contain "fb2".
-
-    Deletion handling:
+    Deletion handling (see inpx_common.check_deleted_and_maybe_parse):
 
       1) If structure.info is available:
-           - find field named DEL (case-insensitive);
-           - if that field == "1" -> record is treated as deleted and skipped.
+            - find field named DEL (case-insensitive);
+            - if that field == "1" -> record is treated as deleted and skipped.
 
       2) If structure.info is NOT available:
-           - look at field #9 (1-based) and then at the last field:
-             * if such a field == "1", parse the record, resolve the book file;
-             * if the file cannot be resolved, treat the record as deleted.
-           - if the file exists, keep the record (even if the flag is "1").
+            - look at field #9 (1-based) and then at the last field:
+              * if such a field == "1", parse the record, resolve the book file;
+              * if the file cannot be resolved, treat the record as deleted.
+            - if the file exists, keep the record (even if the flag is "1").
     """
     matches: list[dict] = []
     truncated = False
@@ -586,21 +351,11 @@ def search_in_inpx_records(pattern: str, max_collect: int = 100):
         logger.warning("No INPX files configured")
         return matches, truncated
 
-    # Split query into tokens, ignore empty bits
-    tokens = [t for t in pattern.casefold().split() if t]
+    positive_needles, negative_needles = inpx_common.tokenize_query(pattern)
 
-    if not tokens:
+    if not positive_needles:
+        # Negative-only queries would match (nearly) the whole catalog.
         return matches, truncated
-
-    positive_needles: list[str] = []
-    negative_needles: list[str] = []
-
-    for tok in tokens:
-        # tokens starting with '-' are treated as NOT filters
-        if tok.startswith("-") and len(tok) > 1:
-            negative_needles.append(tok[1:])
-        else:
-            positive_needles.append(tok)
 
     for inpx_path in INPX_FILES:
         inpx_path = inpx_path.strip()
@@ -612,24 +367,20 @@ def search_in_inpx_records(pattern: str, max_collect: int = 100):
             continue
 
         # Try to discover DEL field index from structure.info
-        del_index: int | None = None
-        field_names = _read_inpx_field_names(inpx_path)
-        if field_names:
-            for i, name in enumerate(field_names):
-                if name.strip().upper() == "DEL":
-                    del_index = i
-                    break
+        del_index = inpx_common.find_del_index(inpx_path)
 
         try:
             with zipfile.ZipFile(inpx_path, "r") as zf:
                 for index_inner_name in zf.namelist():
+                    if (
+                        os.path.basename(index_inner_name)
+                        in inpx_common.INPX_METADATA_BASENAMES
+                    ):
+                        continue
                     try:
                         with zf.open(index_inner_name, "r") as f:
                             for raw_line in f:
-                                try:
-                                    line = raw_line.decode("utf-8", errors="ignore")
-                                except Exception:
-                                    continue
+                                line = inpx_common.decode_inpx_bytes(raw_line)
 
                                 line_stripped = line.strip()
                                 if not line_stripped:
@@ -638,9 +389,7 @@ def search_in_inpx_records(pattern: str, max_collect: int = 100):
                                 line_cf = line.casefold()
 
                                 # AND filter: all positive needles must be present
-                                if positive_needles and not all(
-                                    n in line_cf for n in positive_needles
-                                ):
+                                if not all(n in line_cf for n in positive_needles):
                                     continue
 
                                 # NOT filter: none of the negative needles may be present
@@ -649,22 +398,21 @@ def search_in_inpx_records(pattern: str, max_collect: int = 100):
                                 ):
                                     continue
 
-                                # --- deletion handling in helper ---
-                                is_deleted, parsed_for_reuse = _check_deleted_and_maybe_parse(
-                                    inpx_path=inpx_path,
-                                    line=line,
-                                    line_stripped=line_stripped,
-                                    del_index=del_index,
+                                # --- deletion handling in shared helper ---
+                                is_deleted, parsed_for_reuse = (
+                                    inpx_common.check_deleted_and_maybe_parse(
+                                        inpx_path=inpx_path,
+                                        line=line,
+                                        line_stripped=line_stripped,
+                                        del_index=del_index,
+                                    )
                                 )
                                 if is_deleted:
                                     continue
 
                                 # --- normal parse / add to results ---
-                                parsed = parsed_for_reuse or parse_inpx_record(line)
+                                parsed = parsed_for_reuse or inpx_common.parse_inpx_record(line)
                                 if not parsed:
-                                    # you can keep this quiet if it’s too chatty
-                                    # logger.warning("Could not parse INPX record in %s -> %s",
-                                    #                inpx_path, index_inner_name)
                                     continue
 
                                 record = {
@@ -716,44 +464,53 @@ def _search_cache_key(pattern: str, max_matches: int) -> str:
     """
     Build a stable, order-insensitive key for the search cache.
 
-    - Normalize whitespace and case.
-    - Split into tokens and separate positive vs negative (prefixed with '-').
-    - Deduplicate and sort tokens, so "lem epub" and "epub lem" hit the same key.
+    - Normalize case + whitespace via the shared tokenizer.
+    - Deduplicate and sort tokens, so "lem epub" and "epub lem" hit the
+      same key.
     """
-    # Normalize case + whitespace
-    tokens = [t for t in pattern.casefold().split() if t]
-
-    positive: list[str] = []
-    negative: list[str] = []
-
-    for tok in tokens:
-        if tok.startswith("-") and len(tok) > 1:
-            negative.append(tok[1:])  # strip leading '-'
-        else:
-            positive.append(tok)
-
-    # Deduplicate and sort so order doesn't matter
-    positive_norm = sorted(set(positive))
-    negative_norm = sorted(set(negative))
-
-    # Rebuild canonical query form: all positives first, then negatives with '-'
+    positive, negative = inpx_common.tokenize_query(pattern)
     canonical_query = " ".join(
-        positive_norm + [f"-{t}" for t in negative_norm]
+        sorted(set(positive)) + [f"-{t}" for t in sorted(set(negative))]
     )
 
     raw_key = f"{canonical_query}||{max_matches}"
-    h = hashlib.sha1(raw_key.encode("utf-8"), usedforsecurity=False).hexdigest()
-    return h
+    return hashlib.sha1(raw_key.encode("utf-8"), usedforsecurity=False).hexdigest()
+
+
+def _search_cache_entry_size(entry: dict) -> int:
+    return len(json.dumps(entry, ensure_ascii=False).encode("utf-8"))
+
+
+def _store_search_cache_entry_locked(cache_key: str, entry: dict, size: int) -> None:
+    """
+    Insert an entry and evict oldest ones until within bounds.
+    Must be called while holding SEARCH_CACHE_LOCK.
+    """
+    if cache_key in SEARCH_CACHE:
+        del SEARCH_CACHE[cache_key]
+        _SEARCH_CACHE_SIZES.pop(cache_key, None)
+
+    SEARCH_CACHE[cache_key] = entry
+    _SEARCH_CACHE_SIZES[cache_key] = size
+
+    total = sum(_SEARCH_CACHE_SIZES.values())
+    while SEARCH_CACHE and (
+        len(SEARCH_CACHE) > MAX_SEARCH_CACHE_ENTRIES
+        or total > MAX_SEARCH_CACHE_BYTES
+    ):
+        evicted_key, _ = SEARCH_CACHE.popitem(last=False)
+        total -= _SEARCH_CACHE_SIZES.pop(evicted_key, 0)
 
 
 def _load_search_cache_from_disk(current_generation: str | None) -> None:
     """
-    Load search cache from SEARCH_CACHE_PATH if it matches current_generation.
-    Otherwise, clear in-memory cache.
+    Load search cache from SEARCH_CACHE_PATH if it matches the current
+    catalog generation and the on-disk schema. Otherwise start empty.
     """
-    global SEARCH_CACHE, SEARCH_CACHE_GENERATION
+    global SEARCH_CACHE, SEARCH_CACHE_GENERATION, _SEARCH_CACHE_SIZES
 
-    SEARCH_CACHE = {}
+    SEARCH_CACHE = OrderedDict()
+    _SEARCH_CACHE_SIZES = {}
     SEARCH_CACHE_GENERATION = current_generation
 
     if not os.path.isfile(SEARCH_CACHE_PATH):
@@ -768,51 +525,85 @@ def _load_search_cache_from_disk(current_generation: str | None) -> None:
 
     if not isinstance(data, dict):
         return
-
-    file_gen = data.get("catalog_generation")
+    if data.get("schema") != SEARCH_CACHE_SCHEMA:
+        logger.info("Discarding search cache with unknown schema")
+        return
+    if data.get("catalog_generation") != current_generation:
+        return
     entries = data.get("entries")
-
-    # Invalidate if generations differ
-    if file_gen != current_generation or not isinstance(entries, dict):
+    if not isinstance(entries, dict):
         return
 
-    SEARCH_CACHE = entries
+    loaded: OrderedDict[str, dict] = OrderedDict()
+    sizes: dict[str, int] = {}
+    total = 0
+    for key, entry in entries.items():
+        if not isinstance(key, str) or not isinstance(entry, dict):
+            continue
+        if not isinstance(entry.get("matches"), list):
+            continue
+        try:
+            size = _search_cache_entry_size(entry)
+        except (TypeError, ValueError):
+            continue
+        loaded[key] = entry
+        sizes[key] = size
+        total += size
+
+    # Enforce the bounds, evicting oldest entries first.
+    while loaded and (
+        len(loaded) > MAX_SEARCH_CACHE_ENTRIES or total > MAX_SEARCH_CACHE_BYTES
+    ):
+        evicted_key, _ = loaded.popitem(last=False)
+        total -= sizes.pop(evicted_key, 0)
+
+    SEARCH_CACHE = loaded
+    _SEARCH_CACHE_SIZES = sizes
 
 
-def _save_search_cache_to_disk() -> None:
+def _save_search_cache_to_disk(force: bool = False) -> None:
     """
-    Persist SEARCH_CACHE to SEARCH_CACHE_PATH together with the catalog generation.
-    Ensure the file ends up with permissions 0640.
+    Persist the search cache atomically (mkstemp + rename, mode 0640),
+    WITHOUT holding SEARCH_CACHE_LOCK during the (potentially large)
+    write. Concurrent callers at worst overwrite each other with a
+    complete, self-consistent file.
     """
-    global SEARCH_CACHE_GENERATION
+    global _SEARCH_CACHE_DIRTY, _SEARCH_CACHE_LAST_SAVE
 
-    try:
-        os.makedirs(CACHE_DIR, exist_ok=True)
-    except OSError:
-        # If we can't create cache dir, just skip persisting
-        return
+    with SEARCH_CACHE_LOCK:
+        if not _SEARCH_CACHE_DIRTY and not force:
+            return
+        entries = OrderedDict(SEARCH_CACHE)
+        generation = SEARCH_CACHE_GENERATION
 
     payload = {
-        "catalog_generation": SEARCH_CACHE_GENERATION,
-        "entries": SEARCH_CACHE,
+        "schema": SEARCH_CACHE_SCHEMA,
+        "catalog_generation": generation,
+        "entries": entries,
     }
 
     try:
-        # Write JSON payload
-        with open(SEARCH_CACHE_PATH, "w", encoding="utf-8") as f:
-            json.dump(payload, f, ensure_ascii=False)
-
-        # Enforce permissions 0640 (rw-r-----)
+        os.makedirs(CACHE_DIR, exist_ok=True)
+        fd, tmp_path = tempfile.mkstemp(
+            prefix=".search_cache.", suffix=".tmp", dir=CACHE_DIR
+        )
         try:
-            os.chmod(SEARCH_CACHE_PATH, 0o640)
-        except OSError as e:
-            logger.warning(
-                "Failed to chmod search cache file %s to 0640: %s",
-                SEARCH_CACHE_PATH,
-                e,
-            )
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(payload, f, ensure_ascii=False)
+            os.chmod(tmp_path, 0o640)
+            os.replace(tmp_path, SEARCH_CACHE_PATH)
+        except BaseException:
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+            raise
     except Exception as e:
         logger.warning("Failed to save search cache: %s", e)
+        return
+
+    _SEARCH_CACHE_DIRTY = False
+    _SEARCH_CACHE_LAST_SAVE = time.monotonic()
 
 
 def run_search_with_persistent_cache(
@@ -822,11 +613,11 @@ def run_search_with_persistent_cache(
     """
     Synchronous helper for use via asyncio.to_thread.
 
-    - Uses a process-wide cache (SEARCH_CACHE) that is persisted to disk.
+    - Uses a process-wide, size-bounded cache persisted to disk atomically.
     - Cache is invalidated whenever catalog_meta.json 'generated_at' changes.
     - Falls back to search_in_inpx_records(...) on cache miss.
     """
-    global SEARCH_CACHE, SEARCH_CACHE_GENERATION
+    global _SEARCH_CACHE_DIRTY
 
     cache_key = _search_cache_key(pattern, max_matches)
 
@@ -847,19 +638,30 @@ def run_search_with_persistent_cache(
     # --- cache miss: run real search WITHOUT holding the lock ---
     matches, truncated = search_in_inpx_records(pattern, max_matches)
 
+    entry = {
+        "pattern": pattern,
+        "matches": matches,
+        "truncated": truncated,
+    }
+
     # --- store result back under lock ---
     with SEARCH_CACHE_LOCK:
-        # Generation might have changed while we were searching; re-check
+        # Generation might have changed while we were searching; in that
+        # case drop our (possibly stale) result instead of caching it.
         current_gen2 = _get_catalog_generation_for_search_cache()
         if SEARCH_CACHE_GENERATION != current_gen2:
             _load_search_cache_from_disk(current_gen2)
+        else:
+            _store_search_cache_entry_locked(
+                cache_key, entry, _search_cache_entry_size(entry)
+            )
+            _SEARCH_CACHE_DIRTY = True
 
-        SEARCH_CACHE[cache_key] = {
-            "pattern": pattern,
-            "matches": matches,
-            "truncated": truncated,
-        }
-        SEARCH_CACHE_GENERATION = current_gen2
+    # --- persist (throttled), outside the lock ---
+    if (
+        time.monotonic() - _SEARCH_CACHE_LAST_SAVE
+        >= SEARCH_CACHE_MIN_SAVE_INTERVAL_SECONDS
+    ):
         _save_search_cache_to_disk()
 
     return matches, truncated
@@ -869,14 +671,15 @@ def extract_and_convert_to_format(match: dict, target_format: str):
     """
     For a single INPX match:
       1) Extract the original book file (using extract_book_for_match)
-      2) Convert it to the given format via `ebook-convert`
+      2) Convert it to the given format via `ebook-convert` (with timeout)
       3) Return (converted_path, converted_filename_for_telegram) on success
          or (None, None) on failure.
 
-    Cleans up temp files appropriately.
+    Cleans up temp files on every path, including failures.
     """
     target_format = (target_format or "").strip().lstrip(".").lower()
-    if not target_format:
+    if not TARGET_FORMAT_RE.match(target_format):
+        logger.warning("Rejecting invalid target format %r", target_format)
         return None, None
 
     tmp_book_path, send_name = extract_book_for_match(match)
@@ -887,16 +690,20 @@ def extract_and_convert_to_format(match: dict, target_format: str):
     base_name = os.path.splitext(send_name or os.path.basename(tmp_book_path))[0]
     out_filename = f"{base_name}.{target_format}"
 
-    # Create a temp path for the converted file
-    fd, tmp_out_path = tempfile.mkstemp(suffix=f".{target_format}")
-    os.close(fd)
-
+    tmp_out_path = None
+    success = False
     try:
+        # Create a temp path for the converted file. Inside the try so a
+        # failure here cannot leak the already-extracted original.
+        fd, tmp_out_path = tempfile.mkstemp(suffix=f".{target_format}")
+        os.close(fd)
+
         result = subprocess.run(
             ["ebook-convert", tmp_book_path, tmp_out_path],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            timeout=EBOOK_CONVERT_TIMEOUT_SECONDS,
         )
 
         if result.returncode != 0:
@@ -904,59 +711,48 @@ def extract_and_convert_to_format(match: dict, target_format: str):
                 "ebook-convert failed for %s -> %s: %s",
                 tmp_book_path,
                 tmp_out_path,
-                result.stderr,
+                (result.stderr or "")[-2000:],
             )
+            return None, None
+
+        success = True
+        return tmp_out_path, out_filename
+
+    except subprocess.TimeoutExpired:
+        logger.error(
+            "ebook-convert timed out after %ss for %s",
+            EBOOK_CONVERT_TIMEOUT_SECONDS,
+            tmp_book_path,
+        )
+        return None, None
+    except FileNotFoundError:
+        logger.error("ebook-convert binary not found in PATH")
+        return None, None
+    except Exception as e:
+        logger.error(
+            "Error running ebook-convert on %s: %s",
+            tmp_book_path,
+            e,
+        )
+        return None, None
+    finally:
+        # The extracted original is never needed after the conversion.
+        try:
+            os.remove(tmp_book_path)
+        except OSError:
+            pass
+        if not success and tmp_out_path:
             try:
                 os.remove(tmp_out_path)
             except OSError:
                 pass
-            try:
-                os.remove(tmp_book_path)
-            except OSError:
-                pass
-            return None, None
-
-    except FileNotFoundError:
-        logger.error("ebook-convert binary not found in PATH")
-        try:
-            os.remove(tmp_out_path)
-        except OSError:
-            pass
-        try:
-            os.remove(tmp_book_path)
-        except OSError:
-            pass
-        return None, None
-    except Exception as e:
-        logger.error(
-            "Error running ebook-convert on %s -> %s: %s",
-            tmp_book_path,
-            tmp_out_path,
-            e,
-        )
-        try:
-            os.remove(tmp_out_path)
-        except OSError:
-            pass
-        try:
-            os.remove(tmp_book_path)
-        except OSError:
-            pass
-        return None, None
-
-    # Conversion succeeded; we can delete the original temp file
-    try:
-        os.remove(tmp_book_path)
-    except OSError:
-        pass
-
-    return tmp_out_path, out_filename
 
 
 def extract_book_for_match(match: dict):
     """
-    For a single INPX match dict, resolve the container and extract the inner book
-    into a temporary file.
+    For a single INPX match dict, resolve the container and stream the
+    inner book into a temporary file (size-capped; the member is never
+    fully loaded into memory).
 
     Returns (tmp_path, send_name) on success, or (None, None) on failure.
     """
@@ -964,7 +760,7 @@ def extract_book_for_match(match: dict):
     container_relpath = match["container_relpath"]
     inner_book_name = match["inner_book_name"]
 
-    container_path = resolve_container_path(inpx_path, container_relpath)
+    container_path = inpx_common.resolve_container_path(inpx_path, container_relpath)
     if not container_path:
         logger.warning(
             "Container not found for relpath=%s (from %s -> %s)",
@@ -976,18 +772,7 @@ def extract_book_for_match(match: dict):
 
     try:
         with zipfile.ZipFile(container_path, "r") as cf:
-            member_name = None
-
-            # Exact match first
-            try:
-                cf.getinfo(inner_book_name)
-                member_name = inner_book_name
-            except KeyError:
-                # Fallback by basename
-                for m in cf.namelist():
-                    if os.path.basename(m) == inner_book_name:
-                        member_name = m
-                        break
+            member_name = inpx_common.locate_book_member(cf, inner_book_name)
 
             if not member_name:
                 logger.warning(
@@ -997,12 +782,19 @@ def extract_book_for_match(match: dict):
                 )
                 return None, None
 
-            data = cf.read(member_name)
-
             suffix = os.path.splitext(inner_book_name)[1] or ".bin"
             fd, tmp_path = tempfile.mkstemp(suffix=suffix)
-            with os.fdopen(fd, "wb") as out:
-                out.write(data)
+            extracted = False
+            try:
+                with os.fdopen(fd, "wb") as out, cf.open(member_name, "r") as src:
+                    inpx_common.copy_member_stream(src, out)
+                extracted = True
+            finally:
+                if not extracted:
+                    try:
+                        os.remove(tmp_path)
+                    except OSError:
+                        pass
 
             logger.info(
                 "Extracted book: %s (from container %s; INPX %s -> %s)",
@@ -1013,6 +805,14 @@ def extract_book_for_match(match: dict):
             )
 
             return tmp_path, inner_book_name
+    except inpx_common.ExtractTooLargeError:
+        logger.warning(
+            "Book %s in %s exceeds the extraction limit of %d bytes",
+            inner_book_name,
+            container_path,
+            inpx_common.MAX_EXTRACT_BYTES,
+        )
+        return None, None
     except Exception as e:
         logger.warning(
             "Failed to open or read container %s: %s",
@@ -1022,55 +822,46 @@ def extract_book_for_match(match: dict):
         return None, None
 
 
+def _parse_index(raw: str) -> int | None:
+    """
+    Strictly parse a 1-based result index. Rejects everything int()
+    would sloppily accept: "1_0", non-ASCII digits, floats, huge values.
+    """
+    if not re.fullmatch(r"-?[0-9]{1,7}", raw):
+        return None
+    return int(raw)
+
+
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     message = update.effective_message
-
-    delete_trigger_message = False
 
     # Deep-link handling: /start get_<n> or /start info_<n>
     if context.args:
         arg = context.args[0]
 
-        if arg.startswith("get_"):
-            delete_trigger_message = True
-            try:
-                index = int(arg.split("_", 1)[1])
-            except ValueError:
-                if message:
-                    await message.reply_text("Неверный параметр ссылки.")
-                return
+        # Strict validation: int() alone would also accept "1_0" or
+        # non-ASCII digits.
+        deep_link = re.fullmatch(r"(get|info)_([0-9]{1,6})", arg)
+        if deep_link:
+            kind, index = deep_link.group(1), int(deep_link.group(2))
 
-            # Pretend user ran "/get <index>"
+            # Pretend user ran "/get <index>" or "/info <index>"
             context.args = [str(index)]
-            await pickfmt(update, context)  # your /get handler
+            if kind == "get":
+                await pickfmt(update, context)
+            else:
+                await info_cmd(update, context)
 
-            if delete_trigger_message and message:
+            if message:
                 try:
                     await message.delete()
                 except TelegramError:
                     pass
-
             return
 
-        elif arg.startswith("info_"):
-            delete_trigger_message = True
-            try:
-                index = int(arg.split("_", 1)[1])
-            except ValueError:
-                if message:
-                    await message.reply_text("Неверный параметр ссылки.")
-                return
-
-            # Pretend user ran "/info <index>"
-            context.args = [str(index)]
-            await info_cmd(update, context)
-
-            if delete_trigger_message and message:
-                try:
-                    await message.delete()
-                except TelegramError:
-                    pass
-
+        if arg.startswith(("get_", "info_")):
+            if message:
+                await message.reply_text("Неверный параметр ссылки.")
             return
 
     # Normal /start without deep-link: keep behaviour as-is
@@ -1083,15 +874,17 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
 
     help_text = (
-        "/find <слова>      Поиск книги в каталогах по ключевым словам. Пробел = И, -слово = НЕ\n"        
+        "/find <слова>      Поиск книги в каталогах по ключевым словам. Пробел = И, -слово = НЕ\n"
         "/get <n> [формат]  Получить книгу по номеру #n из поиска.\n"
         "  Примеры:\n"
         "    /get 3         – отправит книгу как есть\n"
         "    /get 3 epub    – конвертирует книгу в EPUB\n"
-        "  Поддерживаемые форматы включают: epub, fb2, pdf, txt, html, doc, mobi и другие\n"        
+        "  Поддерживаемые форматы включают: epub, fb2, pdf, txt, html, doc, mobi и другие\n"
         "/info <n>          Показывает данные о книге по номеру #n из поиска.\n"
         "/compare a b       Сравнить данные о книгах #n1 и #n2 из поиска.\n"
-        "/dump              Полный каталог всех книг (CSV в zip).\n"    )
+        "/dump              Полный каталог всех книг (CSV в zip).\n"
+        "/help              Показать эту справку.\n"
+    )
 
     await message.reply_text(
         f"<pre>{html.escape(help_text)}</pre>",
@@ -1116,7 +909,7 @@ async def unknown_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         return
 
     await help_cmd(update, context)
-    
+
 
 def _cache_key_from_update(update: Update) -> tuple[int, int] | None:
     chat = update.effective_chat
@@ -1124,6 +917,73 @@ def _cache_key_from_update(update: Update) -> tuple[int, int] | None:
     if chat is None or user is None:
         return None
     return (chat.id, user.id)
+
+
+def _fit_escaped(plain: str, budget: int) -> str:
+    """
+    Return the longest prefix of `plain` whose html.escape() form fits
+    within `budget` characters. Trimming must account for escaping because
+    html.escape can expand text up to 6x (e.g. ' -> &#x27;).
+    """
+    if budget <= 0:
+        return ""
+    if len(html.escape(plain)) <= budget:
+        return plain
+    lo, hi = 0, len(plain)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if len(html.escape(plain[:mid])) <= budget:
+            lo = mid
+        else:
+            hi = mid - 1
+    return plain[:lo]
+
+
+async def _send_html_chunk(message, text_html: str) -> None:
+    """
+    Send one HTML message. Never slices HTML markup: if a chunk is
+    somehow over Telegram's hard limit (a bug elsewhere), fall back to
+    plain text instead of corrupting entities/tags.
+    """
+    if len(text_html) > TELEGRAM_HARD_LIMIT:
+        logger.error(
+            "HTML chunk unexpectedly over hard limit (%d chars); sending as plain text",
+            len(text_html),
+        )
+        text = html.unescape(text_html)
+        if len(text) > TELEGRAM_HARD_LIMIT:
+            text = text[: TELEGRAM_HARD_LIMIT - 1]
+        await message.reply_text(text, disable_web_page_preview=True)
+        return
+    await message.reply_text(
+        text_html,
+        parse_mode=ParseMode.HTML,
+        disable_web_page_preview=True,
+    )
+
+
+async def send_long_text(message, text: str) -> None:
+    """
+    Send plain text, chunked so that every message (including the
+    continuation prefix on follow-up chunks) stays within Telegram's limit.
+    """
+    limit = TELEGRAM_MAX_MESSAGE_LEN
+    if len(text) <= limit:
+        await message.reply_text(text)
+        return
+
+    rest_limit = max(100, limit - len(CONTINUATION_PREFIX))
+    pos = 0
+    first = True
+    while pos < len(text):
+        take = limit if first else rest_limit
+        chunk = text[pos : pos + take]
+        if first:
+            await message.reply_text(chunk)
+        else:
+            await message.reply_text(CONTINUATION_PREFIX + chunk)
+        pos += take
+        first = False
 
 
 async def send_matches_list(
@@ -1137,47 +997,51 @@ async def send_matches_list(
         await message.reply_text("not found")
         return
 
-    lines: list[str] = []
-    max_line_len = max(100, TELEGRAM_MAX_MESSAGE_LEN - 200)
+    # Per-line HTML budget: leaves room for the continuation prefix and
+    # for the link markup, so that no message can exceed Telegram's limits
+    # even after HTML escaping (which can expand text up to 6x).
+    line_budget = max(120, TELEGRAM_MAX_MESSAGE_LEN - len(CONTINUATION_PREFIX) - 80)
 
+    lines: list[str] = []
     for idx, rec in enumerate(matches[:MAX_MATCH_DISPLAY], start=1):
         author = rec.get("author") or "<?>"
         title = rec.get("title") or "<?>"
-        ext = rec.get("ext") or "<?>"
+        ext = (rec.get("ext") or "").strip() or "<?>"
 
         # Base text WITHOUT index – index will be a clickable link
         base_plain = f"{author} — {title}"
-
-        if len(base_plain) > max_line_len:
-            # hard-trim the line; user still sees the beginning + ellipsis
-            base_plain = base_plain[: max_line_len - 1] + "…"
+        ext_disp = ext if len(ext) <= 24 else ext[:23] + "…"
 
         if BOT_USERNAME:
             # Deep-link for /info
             info_deeplink = f"https://t.me/{BOT_USERNAME}?start=info_{idx}"
-            index_html = (
-                f"<a href=\"{html.escape(info_deeplink)}\">{idx})</a>"
-            )
+            index_html = f'<a href="{html.escape(info_deeplink)}">{idx})</a>'
 
             # Deep-link for /get on the extension, if we know it
             if ext != "<?>":
                 get_deeplink = f"https://t.me/{BOT_USERNAME}?start=get_{idx}"
                 ext_html = (
-                    f"[<a href=\"{html.escape(get_deeplink)}\">"
-                    f"{html.escape(ext)}</a>]"
+                    f'[<a href="{html.escape(get_deeplink)}">'
+                    f"{html.escape(ext_disp)}</a>]"
                 )
             else:
-                ext_html = f"[{html.escape(ext)}]"
+                ext_html = f"[{html.escape(ext_disp)}]"
 
-            line_html = f"{index_html} {html.escape(base_plain)} {ext_html}"
+            fixed_len = len(index_html) + len(ext_html) + 2
+            base_html = html.escape(
+                _fit_escaped(base_plain, line_budget - fixed_len)
+            )
+            line_html = f"{index_html} {base_html} {ext_html}"
         else:
             # Fallback: no username – plain text only
-            base_with_index = f"{idx}) {base_plain}"
-            line_html = f"{html.escape(base_with_index)} [{html.escape(ext)}]"
+            ext_html = f"[{html.escape(ext_disp)}]"
+            fixed_len = len(str(idx)) + 2 + len(ext_html) + 2
+            base_html = html.escape(
+                _fit_escaped(base_plain, line_budget - fixed_len)
+            )
+            line_html = f"{idx}) {base_html} {ext_html}"
 
         lines.append(line_html)
-
-    shown = min(total_matches, MAX_MATCH_DISPLAY)
 
     header_plain = f"{header_prefix} ({total_matches}"
     if truncated:
@@ -1188,23 +1052,20 @@ async def send_matches_list(
 
     first_chunk = True
     current = header
-    cont_prefix = html.escape("…продолжение…") + "\n\n"
 
     for line in lines:
+        # Continuation chunks must additionally fit the continuation prefix.
+        budget = (
+            TELEGRAM_MAX_MESSAGE_LEN
+            if first_chunk
+            else TELEGRAM_MAX_MESSAGE_LEN - len(CONTINUATION_PREFIX)
+        )
         candidate = current + line + "\n"
 
-        if len(candidate) > TELEGRAM_MAX_MESSAGE_LEN and current.strip():
-            text_to_send = current if first_chunk else cont_prefix + current
+        if len(candidate) > budget and current.strip():
+            text_to_send = current if first_chunk else CONTINUATION_PREFIX + current
 
-            # Hard safety: never send more than Telegram allows
-            if len(text_to_send) > TELEGRAM_HARD_LIMIT:
-                text_to_send = text_to_send[: TELEGRAM_HARD_LIMIT - 1]
-
-            await message.reply_text(
-                text_to_send,
-                parse_mode=ParseMode.HTML,
-                disable_web_page_preview=True,
-            )
+            await _send_html_chunk(message, text_to_send)
             if SEARCH_RESULTS_MESSAGE_DELAY_SECONDS > 0:
                 await asyncio.sleep(SEARCH_RESULTS_MESSAGE_DELAY_SECONDS)
             first_chunk = False
@@ -1213,16 +1074,8 @@ async def send_matches_list(
             current = candidate
 
     if current.strip():
-        text_to_send = current if first_chunk else cont_prefix + current
-
-        if len(text_to_send) > TELEGRAM_HARD_LIMIT:
-            text_to_send = text_to_send[: TELEGRAM_HARD_LIMIT - 1]
-
-        await message.reply_text(
-            text_to_send,
-            parse_mode=ParseMode.HTML,
-            disable_web_page_preview=True,
-        )
+        text_to_send = current if first_chunk else CONTINUATION_PREFIX + current
+        await _send_html_chunk(message, text_to_send)
 
 
 def dedupe_and_sort_matches(matches: list[dict]) -> list[dict]:
@@ -1334,6 +1187,18 @@ async def check_inpx(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         await message.reply_text("Необходимо указать ключевые слова.")
         return
 
+    # Negative-only queries ("just -something") would match nearly the
+    # whole catalog and poison the persistent search cache.
+    positive_tokens, _negative_tokens = inpx_common.tokenize_query(pattern)
+    if not positive_tokens:
+        await message.reply_text(
+            "Запрос должен содержать хотя бы одно слово без '-'.\n"
+            "Примеры:\n"
+            "  /find Пелевин\n"
+            "  /find Пелевин -fb2"
+        )
+        return
+
     await message.reply_text(
         f"⌛ Ищу: {pattern}\n"
     )
@@ -1353,7 +1218,7 @@ async def check_inpx(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 
     key = _cache_key_from_update(update)
     if key is not None:
-        MATCH_CACHE[key] = matches
+        MATCH_CACHE[key] = (matches, truncated)
 
     if total_matches > CHECK_CONFIRM_THRESHOLD and not show_all:
         header_lines = [
@@ -1384,7 +1249,7 @@ async def check_inpx(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         truncated=truncated,
         header_prefix="Matches",
     )
-    
+
 
 async def show_all_results_callback(
     update: Update, context: ContextTypes.DEFAULT_TYPE
@@ -1393,22 +1258,45 @@ async def show_all_results_callback(
     user = query.from_user if query else None
     if not user or user.id not in ALLOWED_USER_IDS:
         if query:
-            await query.answer("Нет доступа", show_alert=True)
+            try:
+                await query.answer("Нет доступа", show_alert=True)
+            except TelegramError:
+                pass
         return
 
-    await query.answer()
+    # Old/inaccessible messages: query.message is None and we cannot
+    # reply into the chat, so answer the callback itself.
+    message = query.message if query else None
+    if message is None:
+        try:
+            await query.answer(
+                "Сообщение слишком старое. Повторите поиск, пожалуйста.",
+                show_alert=True,
+            )
+        except TelegramError:
+            pass
+        return
+
+    try:
+        await query.answer()
+    except TelegramError:
+        pass
 
     key = _cache_key_from_update(update)
-    if key is None:
-        await query.message.reply_text("Результаты поиска недоступны. Повторите поиск еще раз.")
+    cached = MATCH_CACHE.get(key) if key is not None else None
+    if not cached or not cached[0]:
+        await message.reply_text(
+            "Результаты поиска недоступны. Повторите поиск еще раз."
+        )
         return
 
-    matches = MATCH_CACHE.get(key)
-    if not matches:
-        await query.message.reply_text("Результаты поиска недоступны. Повторите поиск еще раз.")
-        return
-
-    await send_matches_list(query.message, matches, truncated=False, header_prefix="Все совпадения")
+    matches, truncated = cached
+    await send_matches_list(
+        message,
+        matches,
+        truncated=truncated,
+        header_prefix="Все совпадения",
+    )
 
 
 async def pickfmt(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1425,28 +1313,34 @@ async def pickfmt(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             "  /get 1 pdf    – конвертирует первую книгу в PDF"
         )
         return
-        
+
     # Parse index
-    try:
-        index = int(context.args[0])
-    except ValueError:
+    index = _parse_index(context.args[0])
+    if index is None:
         await message.reply_text(
             "Первый аргумент должен быть числом, напр. /get 1 epub"
         )
         return
 
-    # Optional format
+    # Optional format: must be a short alphanumeric word (it is used in
+    # a temp-file suffix and in the Telegram caption).
     target_format_arg = context.args[1] if len(context.args) >= 2 else ""
     target_format = target_format_arg.strip().lstrip(".").lower()
+    if target_format and not TARGET_FORMAT_RE.match(target_format):
+        await message.reply_text(
+            "Формат должен быть коротким словом из букв и цифр, напр. /get 1 epub"
+        )
+        return
 
     key = _cache_key_from_update(update)
-    if key is None or key not in MATCH_CACHE:
+    cached = MATCH_CACHE.get(key) if key is not None else None
+    if cached is None:
         await message.reply_text(
             "Сначала выполните поиск\n"
         )
         return
 
-    matches = MATCH_CACHE[key]
+    matches = cached[0]
     if not 1 <= index <= len(matches):
         await message.reply_text(
             f"Поиск не содержит результата с таким номером: всего было найдено {len(matches)} книг"
@@ -1559,20 +1453,20 @@ async def info_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await message.reply_text("Использование: /info <номер в поиске>")
         return
 
-    try:
-        index = int(context.args[0])
-    except ValueError:
+    index = _parse_index(context.args[0])
+    if index is None:
         await message.reply_text("Первый аргумент должен быть числом, напр. /info 1")
         return
 
     key = _cache_key_from_update(update)
-    if key is None or key not in MATCH_CACHE:
+    cached = MATCH_CACHE.get(key) if key is not None else None
+    if cached is None:
         await message.reply_text(
             "Результаты поиска неизвестны. Выполните поиск."
         )
         return
 
-    matches = MATCH_CACHE[key]
+    matches = cached[0]
     if not 1 <= index <= len(matches):
         await message.reply_text(
             f"Поиск не содержит результата с таким номером: всего было найдено {len(matches)} книг"
@@ -1602,7 +1496,13 @@ async def info_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     lines.append("")
 
     inpx_path = match.get("inpx_path") or ""
-    field_names = _read_inpx_field_names(inpx_path) if inpx_path else None
+    # Reading structure.info touches the (large) INPX zip; never block the
+    # event loop with it.
+    field_names = (
+        await asyncio.to_thread(_read_inpx_field_names, inpx_path)
+        if inpx_path
+        else None
+    )
 
     for i, value in enumerate(fields, start=1):
         value = value.strip()
@@ -1621,22 +1521,13 @@ async def info_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     lines.append(f"Файл индекса внутри контейнера: {match.get('index_inner_name') or '<?>'}")
     lines.append(f"Путь к контейнеру (относительный): {match.get('container_relpath') or '<?>'}")
     lines.append(f"Внутреннее имя книги: {match.get('inner_book_name') or '<?>'}")
-    lines.append(f"Выявленное расширение: {match.get('ext') or('<?>' )}")
+    lines.append(f"Выявленное расширение: {match.get('ext') or ('<?>' )}")
     lines.append("")
     lines.append(f"Действительный объем: {size_str}")
 
     text = "\n".join(lines)
 
-    # --- NEW: chunk long /info output safely ---
-    if len(text) > TELEGRAM_MAX_MESSAGE_LEN:
-        for i in range(0, len(text), TELEGRAM_MAX_MESSAGE_LEN):
-            chunk = text[i : i + TELEGRAM_MAX_MESSAGE_LEN]
-            if i == 0:
-                await message.reply_text(chunk)
-            else:
-                await message.reply_text("…продолжение…\n\n" + chunk)
-    else:
-        await message.reply_text(text)
+    await send_long_text(message, text)
 
 
 async def compare_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1651,23 +1542,23 @@ async def compare_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         await message.reply_text("Использование: /compare <номер первой книги из поиска> <номер второй книги из поиска>")
         return
 
-    try:
-        idx1 = int(context.args[0])
-        idx2 = int(context.args[1])
-    except ValueError:
+    idx1 = _parse_index(context.args[0])
+    idx2 = _parse_index(context.args[1])
+    if idx1 is None or idx2 is None:
         await message.reply_text(
             "Оба аргумента должны быть числами, напр. /compare 1 2"
         )
         return
 
     key = _cache_key_from_update(update)
-    if key is None or key not in MATCH_CACHE:
+    cached = MATCH_CACHE.get(key) if key is not None else None
+    if cached is None:
         await message.reply_text(
             "Сначала выполните поиск."
         )
         return
 
-    matches = MATCH_CACHE[key]
+    matches = cached[0]
     total = len(matches)
     if not (1 <= idx1 <= total) or not (1 <= idx2 <= total):
         await message.reply_text(
@@ -1687,8 +1578,15 @@ async def compare_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
     inpx1 = match1.get("inpx_path") or ""
     inpx2 = match2.get("inpx_path") or ""
-    names1 = _read_inpx_field_names(inpx1) if inpx1 else None
-    names2 = _read_inpx_field_names(inpx2) if inpx2 else None
+
+    # Reading structure.info touches the (large) INPX zips; never block
+    # the event loop with it.
+    async def _names(path: str):
+        return (
+            await asyncio.to_thread(_read_inpx_field_names, path) if path else None
+        )
+
+    names1, names2 = await asyncio.gather(_names(inpx1), _names(inpx2))
 
     max_len = max(len(fields1), len(fields2))
     diff_lines: list[str] = []
@@ -1749,26 +1647,17 @@ async def compare_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         header_lines.append("")
         text = "\n".join(header_lines + diff_lines)
 
-    if len(text) > TELEGRAM_MAX_MESSAGE_LEN:
-        chunks = [
-            text[i : i + TELEGRAM_MAX_MESSAGE_LEN]
-            for i in range(0, len(text), TELEGRAM_MAX_MESSAGE_LEN)
-        ]
-        for i, chunk in enumerate(chunks):
-            if i == 0:
-                await message.reply_text(chunk)
-            else:
-                await message.reply_text("…продолжение…\n\n" + chunk)
-    else:
-        await message.reply_text(text)
+    await send_long_text(message, text)
 
 
 async def export_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """
     /export, /catalog, /dump
 
-    Send all catalog-part*.csv.zip files from cache as separate documents.
-    The files are generated by the external generate_catalog.py script.
+    Send all catalog part files from cache as separate documents.
+    Prefers the exact part list recorded by the last successful
+    generate_catalog.py run, so parts of two generations are never mixed
+    while regeneration is in progress.
     """
     message = update.effective_message
     if message is None:
@@ -1795,16 +1684,29 @@ async def export_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         if name.startswith("catalog-part") and name.endswith(".csv.zip")
     )
 
-    if not all_files:
+    # Prefer the exact part list from the last successful generation.
+    part_names: list[str] = []
+    if isinstance(meta, dict):
+        parts = meta.get("parts")
+        if isinstance(parts, list):
+            part_names = [
+                name
+                for name in parts
+                if isinstance(name, str) and name in all_files
+            ]
+    if not part_names:
+        part_names = all_files
+
+    if not part_names:
         await message.reply_text(
             "Экспорт каталога сейчас недоступен.\n"
             "Повторите попытку завтра."
         )
         return
 
-    total_parts = len(all_files)
+    total_parts = len(part_names)
     generated_at = None
-    if meta and isinstance(meta, dict):
+    if isinstance(meta, dict):
         generated_at = meta.get("generated_at")
 
     header_msg = f"Отправляю каталог в {total_parts} частях."
@@ -1812,17 +1714,27 @@ async def export_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         header_msg += f"\nGenerated at: {generated_at}"
     await message.reply_text(header_msg)
 
-    for idx, name in enumerate(all_files, start=1):
+    for idx, name in enumerate(part_names, start=1):
         path = os.path.join(CACHE_DIR, name)
         try:
             st = os.stat(path)
-            size_mb = st.st_size / (1024 * 1024)
-            caption = (
-                f"Catalog export – part {idx} of {total_parts}\n"
-                f"Size: {size_mb:.2f} MB"
-            )
         except OSError:
-            caption = f"Catalog export – part {idx} of {total_parts}"
+            await message.reply_text(
+                f"Не получилось послать том каталога {idx} ({name})."
+            )
+            continue
+
+        if st.st_size > TELEGRAM_DOC_LIMIT_BYTES:
+            await message.reply_text(
+                f"Том {idx} ({name}, {format_mb(st.st_size)}) превышает лимит "
+                f"Telegram {format_mb(TELEGRAM_DOC_LIMIT_BYTES)} и не может быть отправлен."
+            )
+            continue
+
+        caption = (
+            f"Catalog export – part {idx} of {total_parts}\n"
+            f"Size: {st.st_size / (1024 * 1024):.2f} MB"
+        )
 
         try:
             with open(path, "rb") as f:
@@ -1888,7 +1800,7 @@ async def log_any_update(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
     logger.info(
         "Incoming update: user_id=%s username=%r first_name=%r last_name=%r "
-        "chat_id=%s chat_type=%s content_type=%r text=%r",
+        "chat_id=%s chat_type=%s content_type=%r text_len=%s",
         user_id,
         username,
         first_name,
@@ -1896,8 +1808,12 @@ async def log_any_update(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         chat_id,
         chat_type,
         content_type,
-        text,
+        len(text) if text is not None else None,
     )
+    # Full message text only at DEBUG level: journals may be readable by
+    # more people than the bot's allowlist.
+    if text is not None:
+        logger.debug("Incoming message text: %r", text)
 
     # IMPORTANT: do not reply from here; this is logging-only
     return
@@ -1910,6 +1826,7 @@ async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> N
 async def post_init(application: Application) -> None:
     # Only the "canonical" commands; aliases still work but won't be suggested
     commands = [
+        BotCommand("help", "Показать справку"),
         BotCommand("find", "Искать книгу по ключевым словам. Пробел = И, -слово = НЕ"),
         BotCommand("get", "Получить книгу по номеру в поиске"),
         BotCommand("info", "Получить информацию о книге по номеру в поиске"),
@@ -1922,6 +1839,15 @@ async def post_init(application: Application) -> None:
     me = await application.bot.get_me()
     BOT_USERNAME = me.username
 
+
+async def post_shutdown(application: Application) -> None:
+    # Best-effort final persist of the search cache.
+    try:
+        await asyncio.to_thread(_save_search_cache_to_disk, True)
+    except Exception as e:
+        logger.warning("Failed to persist search cache on shutdown: %s", e)
+
+
 def main() -> None:
     load_config()
 
@@ -1929,6 +1855,7 @@ def main() -> None:
         ApplicationBuilder()
         .token(BOT_TOKEN)
         .post_init(post_init)
+        .post_shutdown(post_shutdown)
         .build()
     )
 
@@ -1938,6 +1865,9 @@ def main() -> None:
 
     application.add_handler(
         CommandHandler("start", start, filters=allowed_users_filter)
+    )
+    application.add_handler(
+        CommandHandler("help", help_cmd, filters=allowed_users_filter)
     )
     application.add_handler(
         CommandHandler(
@@ -1997,7 +1927,6 @@ def main() -> None:
     application.add_error_handler(error_handler)
 
     application.run_polling(drop_pending_updates=True)
-
 
 
 if __name__ == "__main__":
