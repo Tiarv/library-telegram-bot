@@ -20,7 +20,6 @@ import sys
 import tempfile
 import time
 import zipfile
-from collections import Counter
 from typing import Any, Dict, List
 
 import inpx_common
@@ -45,7 +44,7 @@ logger = logging.getLogger("catalog_generator")
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CACHE_DIR = os.path.join(BASE_DIR, "cache")
 CATALOG_META_PATH = os.path.join(CACHE_DIR, "catalog_meta.json")
-CATALOG_VERSION = 2  # bump if CSV schema changes
+CATALOG_VERSION = 3  # bump if CSV schema changes
 
 
 # --- INPX signatures / metadata ---
@@ -164,54 +163,32 @@ def cleanup_old_parts(current_parts: List[str]) -> None:
 
 # --- Column naming ---
 
-def build_global_field_names(inpx_files: List[str], max_fields: int) -> List[str]:
+def inpx_columns(inpx_path: str) -> List[str]:
     """
-    Build a global list of column names for positions 1..max_fields.
+    Column names for one INPX, one per field position, as many as its
+    longest record has: the structure.info name (upper-cased, the way
+    find_field_index reads it), or 'FieldN' where there is none.
 
-    Field names come from structure.info via the shared module, which
-    preserves positional information: empty positions stay empty instead
-    of shifting all following columns left.
-
-    For each field index i, look at all structure.info definitions across
-    all INPX that have a name at that position, and pick the most frequent
-    name. If no name is known for that index, fall back to 'FieldN'.
+    Rows are written by these names, so two libraries with different
+    layouts each land in the right columns of the shared CSV.
     """
-    if max_fields <= 0:
-        return []
+    max_fields = 0
+    for _, _, line in inpx_common.iter_inpx_lines(inpx_path):
+        parts = inpx_common.split_record(line)
+        if parts is not None and len(parts) > max_fields:
+            max_fields = len(parts)
 
-    counters: List[Counter] = [Counter() for _ in range(max_fields)]
-
-    for path in inpx_files:
-        path = path.strip()
-        if not path or not os.path.isfile(path):
-            continue
-        names = inpx_common.read_inpx_field_names(path)
-        if not names:
-            continue
-
-        for idx, raw_name in enumerate(names):
-            if idx >= max_fields:
-                break
-            name = raw_name.strip()
-            if name:
-                counters[idx][name] += 1
-
-    columns: List[str] = []
-    for i in range(max_fields):
-        if counters[i]:
-            # Most common name for this position
-            name, _ = counters[i].most_common(1)[0]
-            columns.append(name)
-        else:
-            columns.append(f"Field{i + 1}")
-
-    return columns
+    names = inpx_common.read_inpx_field_names(inpx_path) or []
+    return [
+        (names[i].strip().upper() if i < len(names) else "") or f"Field{i + 1}"
+        for i in range(max_fields)
+    ]
 
 
 # --- Catalog generation ---
 
 class _CountingCsvWriter:
-    """csv.writer-compatible wrapper that counts UTF-8 bytes written."""
+    """File-like wrapper for the csv module that counts UTF-8 bytes written."""
 
     def __init__(self, fp):
         self._fp = fp
@@ -220,19 +197,6 @@ class _CountingCsvWriter:
     def write(self, s):
         self.bytes_written += len(s.encode("utf-8"))
         return self._fp.write(s)
-
-
-def discover_max_fields(inpx_files: List[str]) -> int:
-    max_fields = 0
-    for inpx_path in inpx_files:
-        inpx_path = inpx_path.strip()
-        if not inpx_path or not os.path.isfile(inpx_path):
-            continue
-        for _, _, line in inpx_common.iter_inpx_lines(inpx_path):
-            parts = inpx_common.split_record(line)
-            if parts is not None and len(parts) > max_fields:
-                max_fields = len(parts)
-    return max_fields
 
 
 def generate_catalog_parts(
@@ -250,15 +214,16 @@ def generate_catalog_parts(
     """
     os.makedirs(CACHE_DIR, exist_ok=True)
 
-    logger.info("Discovering max number of fields across all INPX...")
-    max_fields = discover_max_fields(inpx_files)
-    if max_fields <= 0:
+    logger.info("Reading the column layout of every INPX...")
+    columns = {
+        path: inpx_columns(path) for path in inpx_files if os.path.isfile(path)
+    }
+    if not any(columns.values()):
         logger.warning("No INPX records found; catalog will be empty.")
-        max_fields = 0
 
-    # Build smarter column names using structure.info where available
-    field_columns = build_global_field_names(inpx_files, max_fields)
-    header = field_columns + ["source_inpx", "index_inner_name"]
+    # Every column name once, in the order first seen.
+    header = list(dict.fromkeys(c for cols in columns.values() for c in cols))
+    header += ["source_inpx", "index_inner_name"]
 
     part_paths: List[str] = []
 
@@ -275,8 +240,10 @@ def generate_catalog_parts(
         os.close(fd)
         csv_file_local = open(tmp_csv_local, "w", encoding="utf-8", newline="")
         counting_writer_local = _CountingCsvWriter(csv_file_local)
-        csv_writer = csv.writer(counting_writer_local)
-        csv_writer.writerow(header)
+        csv_writer = csv.DictWriter(
+            counting_writer_local, fieldnames=header, restval=""
+        )
+        csv_writer.writeheader()
 
         csv_file = csv_file_local
         writer = csv_writer
@@ -347,6 +314,7 @@ def generate_catalog_parts(
             # Folder and file name only: the CSV goes to users, who need to
             # tell libraries apart but not to see the server's full paths.
             source_name = "/".join(inpx_path.split(os.sep)[-2:])
+            cols = columns[inpx_path]
 
             # Skip deleted records exactly like the bot's search does.
             del_index = inpx_common.find_field_index(
@@ -364,15 +332,15 @@ def generate_catalog_parts(
                 if parts is None:
                     continue
 
-                # Neutralise spreadsheet formula injection
-                row_fields = [inpx_common.sanitize_csv_cell(p.strip()) for p in parts]
-                if len(row_fields) < max_fields:
-                    row_fields.extend([""] * (max_fields - len(row_fields)))
-                elif len(row_fields) > max_fields:
-                    row_fields = row_fields[:max_fields]
-
-                meta = [source_name, inner_name]
-                writer.writerow(row_fields + meta)
+                # By column name; zip() drops fields beyond the known columns.
+                # shortcut: if a structure.info repeats a column name, only
+                # the last of those values is kept; number them if that shows up.
+                row = dict(
+                    zip(cols, (inpx_common.sanitize_csv_cell(p.strip()) for p in parts))
+                )
+                row["source_inpx"] = source_name
+                row["index_inner_name"] = inner_name
+                writer.writerow(row)
                 rows_in_part += 1
                 total_records += 1
 

@@ -10,10 +10,13 @@ from unittest import mock
 import generate_catalog as gc
 
 
-def record(title, deleted="0"):
+COMMON = "AUTHOR;GENRE;TITLE;SERIES;SERNO;FILE;SIZE;LIBID;DEL;EXT;DATE;"
+
+
+def record(title, deleted="0", tail=("", "fb2-000001-000200.zip", "ru")):
     return "\x04".join(
         ["Lem", "sf", title, "", "", "100", "1", "100", deleted, "fb2", "2020-01-01",
-         "", "fb2-000001-000200.zip", "ru"]
+         *tail]
     ) + "\r\n"
 
 
@@ -34,8 +37,8 @@ class Generator(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
-    def write_inpx(self, name, text, mode="w"):
-        with zipfile.ZipFile(self.inpx, mode) as zf:
+    def write_inpx(self, name, text, mode="w", path=None):
+        with zipfile.ZipFile(path or self.inpx, mode) as zf:
             zf.writestr(name, text)
 
     def test_failed_run_keeps_old_catalog(self):
@@ -85,6 +88,30 @@ class Generator(unittest.TestCase):
                 )
             titles.append([row[2] for row in rows[1:]])
         self.assertEqual(titles, [["One", "Two"], ["Three", "Four"]])
+
+    def test_libraries_with_different_layouts_keep_their_columns(self):
+        other = os.path.join(os.path.dirname(self.inpx), "other.inpx")
+        with open(os.path.join(os.path.dirname(self.inpx), "bot.conf"), "w") as f:
+            f.write(f"[bot]\ninpx_files = {self.inpx}, {other}\n")
+        self.write_inpx("structure.info", COMMON + "INSNO;FOLDER;LANG;")
+        self.write_inpx("a.inp", record("Solaris", tail=("7", "arch.zip", "ru")), mode="a")
+        self.write_inpx("structure.info", COMMON + "LANG;LIBRATE;", path=other)
+        self.write_inpx("b.inp", record("Eden", tail=("pl", "5")), mode="a", path=other)
+
+        gc.main()
+
+        (name,) = gc.load_catalog_meta()["parts"]
+        with zipfile.ZipFile(os.path.join(self.cache, name)) as zf:
+            text = zf.read(zf.namelist()[0]).decode("utf-8")
+        solaris, eden = csv.DictReader(io.StringIO(text))
+        self.assertEqual(
+            (solaris["TITLE"], solaris["INSNO"], solaris["FOLDER"], solaris["LANG"], solaris["LIBRATE"]),
+            ("Solaris", "7", "arch.zip", "ru", ""),
+        )
+        self.assertEqual(
+            (eden["TITLE"], eden["INSNO"], eden["FOLDER"], eden["LANG"], eden["LIBRATE"]),
+            ("Eden", "", "", "pl", "5"),
+        )
 
 
 if __name__ == "__main__":
