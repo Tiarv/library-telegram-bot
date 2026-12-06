@@ -74,6 +74,43 @@ class LibraryGone(unittest.IsolatedAsyncioTestCase):
         self.assertIn("недоступен", update.effective_message.reply_text.await_args[0][0])
 
 
+class LongQuery(unittest.IsolatedAsyncioTestCase):
+    async def test_very_long_query_is_still_searched(self):
+        update = fake_update("x" * 4096)
+        with mock.patch.object(bot, "INPX_FILES", [__file__]), mock.patch.object(
+            bot, "search_in_inpx_records", return_value=([], False)
+        ) as search:
+            await bot.check_inpx(update, SimpleNamespace(args=None))
+        search.assert_called_once()
+        for call in update.effective_message.reply_text.await_args_list:
+            self.assertLessEqual(len(call.args[0]), bot.TELEGRAM_MAX_MESSAGE_LEN)
+
+
+class Dump(unittest.IsolatedAsyncioTestCase):
+    async def test_catalog_replaced_while_sending_is_still_sent_whole(self):
+        with tempfile.TemporaryDirectory() as cache:
+            names = ["catalog-part01-old.csv.zip", "catalog-part02-old.csv.zip"]
+            for name in names:
+                with open(os.path.join(cache, name), "w") as f:
+                    f.write(name)
+            sent = []
+
+            async def reply_document(document, filename, caption):
+                sent.append(document.read().decode())
+                for name in os.listdir(cache):  # the daily job cleans up
+                    os.remove(os.path.join(cache, name))
+
+            update = fake_update("/dump")
+            update.effective_message.reply_document = reply_document
+            with mock.patch.multiple(
+                bot,
+                CACHE_DIR=cache,
+                CATALOG_META_PATH=os.path.join(cache, "catalog_meta.json"),
+            ):
+                await bot.export_cmd(update, None)
+        self.assertEqual(sent, names)
+
+
 class Caption(unittest.TestCase):
     def test_longest_caption_fits_telegram_limit(self):
         huge = {"author": "А" * 5000, "title": "Б" * 5000, "ext": "x" * 5000}

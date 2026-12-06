@@ -109,6 +109,30 @@ class Text(unittest.TestCase):
         self.assertEqual(ic.sanitize_csv_cell("Solaris"), "Solaris")
 
 
+class BotConf(unittest.TestCase):
+    def test_inpx_files_list(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            conf = os.path.join(tmp, "bot.conf")
+            with self.assertRaises(ValueError):  # no file yet
+                ic.load_inpx_files_from_bot_conf(conf)
+
+            with open(conf, "w") as f:
+                f.write(
+                    "[bot]\ninpx_files =\n"
+                    '    "/a/one.inpx",\n'
+                    "    /b/two.inpx, '/c/three.inpx'\n"
+                )
+            self.assertEqual(
+                ic.load_inpx_files_from_bot_conf(conf),
+                ["/a/one.inpx", "/b/two.inpx", "/c/three.inpx"],
+            )
+
+            with open(conf, "w") as f:
+                f.write("[bot]\ninpx_files =\n")
+            with self.assertRaises(ValueError):
+                ic.load_inpx_files_from_bot_conf(conf)
+
+
 class IterInpxLines(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()

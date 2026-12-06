@@ -73,20 +73,6 @@ def get_inpx_signatures(inpx_files: List[str]) -> List[Dict[str, Any]]:
     return sigs
 
 
-def load_catalog_meta() -> Dict[str, Any] | None:
-    if not os.path.isfile(CATALOG_META_PATH):
-        return None
-    try:
-        with open(CATALOG_META_PATH, "r", encoding="utf-8") as f:
-            meta = json.load(f)
-        if not isinstance(meta, dict):
-            return None
-        return meta
-    except Exception as e:
-        logger.warning("Failed to load catalog metadata: %s", e)
-        return None
-
-
 def save_catalog_meta(meta: Dict[str, Any]) -> None:
     """
     Write catalog metadata atomically (mkstemp + rename, mode 0640).
@@ -111,8 +97,9 @@ def save_catalog_meta(meta: Dict[str, Any]) -> None:
                 pass
 
 
-def catalog_cache_is_valid(current_sigs: List[Dict[str, Any]]) -> bool:
-    meta = load_catalog_meta()
+def catalog_cache_is_valid(
+    meta: Dict[str, Any] | None, current_sigs: List[Dict[str, Any]]
+) -> bool:
     if not meta:
         return False
 
@@ -397,13 +384,15 @@ def main() -> None:
         logger.error("No valid INPX files found. Nothing to do.")
         sys.exit(1)
 
-    meta = load_catalog_meta()
-    if meta and catalog_cache_is_valid(sigs):
+    meta = inpx_common.load_catalog_meta(CATALOG_META_PATH)
+    if catalog_cache_is_valid(meta, sigs):
         logger.info("Catalog cache is already valid. Nothing to do.")
         return
 
     logger.info("Catalog cache is missing or outdated; regenerating...")
-    old_parts = meta.get("parts") if meta else None
+    # Everything already in the cache survives a failed run, whether or not
+    # the old metadata could be read.
+    before = os.listdir(CACHE_DIR) if os.path.isdir(CACHE_DIR) else []
     generation_stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
     try:
         part_paths = generate_catalog_parts(inpx_files, generation_stamp)
@@ -421,7 +410,7 @@ def main() -> None:
     except BaseException:
         # Failed run: remove only what it wrote, so the previous catalog
         # stays complete and failed runs do not pile up on disk.
-        cleanup_old_parts(old_parts if isinstance(old_parts, list) else [])
+        cleanup_old_parts(before)
         raise
 
     # Only now, with the new catalog and metadata in place, remove parts

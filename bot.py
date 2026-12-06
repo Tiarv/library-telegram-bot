@@ -5,14 +5,12 @@ import os
 import re
 import secrets
 import logging
-import configparser
-from pathlib import Path
+import contextlib
 import zipfile
 import asyncio
 import tempfile
 import subprocess
 import html
-import json
 
 import inpx_common
 from telegram.error import BadRequest, NetworkError, RetryAfter, TelegramError
@@ -153,21 +151,9 @@ def load_config() -> None:
     global MAX_MATCH_COLLECT, MAX_MATCH_DISPLAY
     global CHECK_CONFIRM_THRESHOLD, SEARCH_RESULTS_MESSAGE_DELAY_SECONDS
 
-    script_dir = Path(__file__).resolve().parent
-    config_path = script_dir / "bot.conf"
-
-    if not config_path.is_file():
-        raise RuntimeError(
-            f"Config file not found: {config_path} (copy bot.conf.example)"
-        )
-
-    cfg = configparser.ConfigParser()
-    cfg.read(config_path)
-
-    if "bot" not in cfg:
-        raise RuntimeError("[bot] section missing in config file")
-
-    section = cfg["bot"]
+    section = inpx_common.read_bot_section(
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), "bot.conf")
+    )
 
     # Token
     BOT_TOKEN = section.get("token", "").strip()
@@ -196,11 +182,7 @@ def load_config() -> None:
 
     # INPX files: parsed by the shared module so that bot.py,
     # generate_catalog.py and dupe-checker.py always agree on the file set.
-    raw_inpx = section.get("inpx_files", "")
-    files = inpx_common.load_inpx_files(raw_inpx)
-    if not files:
-        raise RuntimeError("inpx_files is missing or empty in [bot] section")
-    INPX_FILES = files
+    INPX_FILES = inpx_common.load_inpx_files(section)
 
     # Optional tunable parameters (override defaults if present)
     try:
@@ -882,9 +864,9 @@ async def check_inpx(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         await message.reply_text("Каталог недоступен. Попробуйте позже.")
         return
 
-    await message.reply_text(
-        f"⌛ Ищу: {pattern}\n"
-    )
+    # A pasted long text must still fit into one message.
+    shown = pattern if len(pattern) <= 200 else pattern[:199] + "…"
+    await message.reply_text(f"⌛ Ищу: {shown}\n")
 
     matches, truncated = await asyncio.to_thread(
         search_in_inpx_records,
@@ -1363,13 +1345,7 @@ async def export_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         )
         return
 
-    meta = None
-    try:
-        if os.path.isfile(CATALOG_META_PATH):
-            with open(CATALOG_META_PATH, "r", encoding="utf-8") as f:
-                meta = json.load(f)
-    except Exception as e:
-        logger.warning("Failed to load catalog metadata in bot: %s", e)
+    meta = inpx_common.load_catalog_meta(CATALOG_META_PATH) or {}
 
     all_files = sorted(
         name
@@ -1378,17 +1354,12 @@ async def export_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     )
 
     # Prefer the exact part list from the last successful generation.
-    part_names: list[str] = []
-    if isinstance(meta, dict):
-        parts = meta.get("parts")
-        if isinstance(parts, list):
-            part_names = [
-                name
-                for name in parts
-                if isinstance(name, str) and name in all_files
-            ]
-    if not part_names:
-        part_names = all_files
+    parts = meta.get("parts")
+    part_names = [
+        name
+        for name in (parts if isinstance(parts, list) else [])
+        if isinstance(name, str) and name in all_files
+    ] or all_files
 
     if not part_names:
         await message.reply_text(
@@ -1397,50 +1368,52 @@ async def export_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         )
         return
 
-    total_parts = len(part_names)
-    generated_at = None
-    if isinstance(meta, dict):
-        generated_at = meta.get("generated_at")
-
-    header_msg = f"Отправляю каталог в {total_parts} частях."
-    if generated_at:
-        header_msg += f"\nGenerated at: {generated_at}"
-    await message.reply_text(header_msg)
-
-    for idx, name in enumerate(part_names, start=1):
-        path = os.path.join(CACHE_DIR, name)
+    with contextlib.ExitStack() as stack:
+        # Open every part before sending the first: the daily job may
+        # delete this generation while we send, and an open file stays
+        # readable.
         try:
-            st = os.stat(path)
+            files = [
+                stack.enter_context(open(os.path.join(CACHE_DIR, name), "rb"))
+                for name in part_names
+            ]
         except OSError:
             await message.reply_text(
-                f"Не получилось послать том каталога {idx} ({name})."
+                "Каталог сейчас обновляется. Повторите попытку через минуту."
             )
-            continue
+            return
 
-        if st.st_size > TELEGRAM_DOC_LIMIT_BYTES:
-            await message.reply_text(
-                f"Том {idx} ({name}, {format_mb(st.st_size)}) превышает лимит "
-                f"Telegram {format_mb(TELEGRAM_DOC_LIMIT_BYTES)} и не может быть отправлен."
+        total_parts = len(part_names)
+        header_msg = f"Отправляю каталог в {total_parts} частях."
+        if meta.get("generated_at"):
+            header_msg += f"\nGenerated at: {meta['generated_at']}"
+        await message.reply_text(header_msg)
+
+        for idx, (name, f) in enumerate(zip(part_names, files), start=1):
+            size = os.fstat(f.fileno()).st_size
+            if size > TELEGRAM_DOC_LIMIT_BYTES:
+                await message.reply_text(
+                    f"Том {idx} ({name}, {format_mb(size)}) превышает лимит "
+                    f"Telegram {format_mb(TELEGRAM_DOC_LIMIT_BYTES)} и не может быть отправлен."
+                )
+                continue
+
+            caption = (
+                f"Catalog export – part {idx} of {total_parts}\n"
+                f"Size: {format_mb(size)}"
             )
-            continue
 
-        caption = (
-            f"Catalog export – part {idx} of {total_parts}\n"
-            f"Size: {st.st_size / (1024 * 1024):.2f} MB"
-        )
-
-        try:
-            with open(path, "rb") as f:
+            try:
                 await message.reply_document(
                     document=f,
                     filename=name,
                     caption=caption,
                 )
-        except Exception as e:
-            logger.error("Failed to send catalog part %s: %s", path, e)
-            await message.reply_text(
-                f"Не получилось послать том каталога {idx} ({name})."
-            )
+            except Exception as e:
+                logger.error("Failed to send catalog part %s: %s", name, e)
+                await message.reply_text(
+                    f"Не получилось послать том каталога {idx} ({name})."
+                )
 
 
 async def log_any_update(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:

@@ -14,6 +14,7 @@ catalog exporter and the diagnostic tools always agree on:
 from __future__ import annotations
 
 import configparser
+import json
 import logging
 import os
 import zipfile
@@ -394,17 +395,33 @@ def sanitize_csv_cell(value: str) -> str:
 
 # --- bot.conf parsing (shared, so all tools see the same file set) ---
 
-def load_inpx_files(raw_value: str) -> list[str]:
+def read_bot_section(config_path) -> configparser.SectionProxy:
     """
-    Parse the inpx_files value from bot.conf.
+    Return the [bot] section of bot.conf. Raises ValueError on any problem.
+    """
+    cfg = configparser.ConfigParser()
+    if not cfg.read(config_path):
+        raise ValueError(
+            f"Could not read config file: {config_path} "
+            "(copy bot.conf.example to bot.conf)"
+        )
+    if "bot" not in cfg:
+        raise ValueError("[bot] section missing in config file")
+    return cfg["bot"]
+
+
+def load_inpx_files(section) -> list[str]:
+    """
+    Parse inpx_files from the [bot] section of bot.conf.
 
     Accepts comma- and newline-separated entries with optional
     surrounding quotes, and expands '~'. No inline comment handling:
     a path containing '#' or ';' is kept verbatim (it simply will not
-    exist if it was meant as a comment).
+    exist if it was meant as a comment). Raises ValueError if no file
+    is configured.
     """
     files: list[str] = []
-    for line in raw_value.splitlines():
+    for line in section.get("inpx_files", "").splitlines():
         for part in line.split(","):
             part = part.strip()
             if not part:
@@ -414,20 +431,30 @@ def load_inpx_files(raw_value: str) -> list[str]:
             if not part:
                 continue
             files.append(os.path.expanduser(part))
-    return files
-
-
-def load_inpx_files_from_bot_conf(config_path: str) -> list[str]:
-    """
-    Read inpx_files from bot.conf. Raises ValueError on any problem.
-    """
-    cfg = configparser.ConfigParser()
-    if not cfg.read(config_path):
-        raise ValueError(f"Could not read config file: {config_path}")
-    if "bot" not in cfg:
-        raise ValueError("[bot] section missing in config file")
-    raw = cfg["bot"].get("inpx_files", "").strip()
-    files = load_inpx_files(raw)
     if not files:
         raise ValueError("inpx_files is missing or empty in [bot] section")
     return files
+
+
+def load_inpx_files_from_bot_conf(config_path) -> list[str]:
+    """
+    Read inpx_files from bot.conf. Raises ValueError on any problem.
+    """
+    return load_inpx_files(read_bot_section(config_path))
+
+
+# --- catalog metadata (written by generate_catalog.py, read by /dump) ---
+
+def load_catalog_meta(path: str) -> dict | None:
+    """
+    Return the catalog metadata, or None if it is missing or unusable.
+    """
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            meta = json.load(f)
+    except FileNotFoundError:
+        return None
+    except Exception as e:
+        logger.warning("Failed to load catalog metadata: %s", e)
+        return None
+    return meta if isinstance(meta, dict) else None

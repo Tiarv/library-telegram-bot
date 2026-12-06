@@ -37,6 +37,9 @@ class Generator(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
+    def meta(self):
+        return gc.inpx_common.load_catalog_meta(gc.CATALOG_META_PATH)
+
     def write_inpx(self, name, text, mode="w", path=None):
         with zipfile.ZipFile(path or self.inpx, mode) as zf:
             zf.writestr(name, text)
@@ -55,16 +58,28 @@ class Generator(unittest.TestCase):
 
         # Old catalog untouched, nothing left behind by the failed run.
         self.assertEqual(sorted(os.listdir(self.cache)), good)
-        self.assertEqual(gc.load_catalog_meta()["parts"], [good[0]])
+        self.assertEqual(self.meta()["parts"], [good[0]])
+
+    def test_failed_run_keeps_old_parts_when_metadata_is_unreadable(self):
+        self.write_inpx("a.inp", record("Solaris"))
+        gc.main()
+        good = sorted(os.listdir(self.cache))
+        with open(gc.CATALOG_META_PATH, "w") as f:
+            f.write("{")  # damaged
+
+        with mock.patch.object(gc.os, "replace", side_effect=OSError("disk full")):
+            with self.assertLogs("inpx_common", "WARNING"), self.assertRaises(OSError):
+                gc.main()
+        self.assertEqual(sorted(os.listdir(self.cache)), good)
 
     def test_missing_part_file_is_regenerated(self):
         self.write_inpx("a.inp", record("Solaris"))
         gc.main()
-        part = gc.load_catalog_meta()["parts"][0]
+        part = self.meta()["parts"][0]
         os.remove(os.path.join(self.cache, part))  # e.g. a cache cleanup
 
         gc.main()  # the INPX did not change, the catalog must still come back
-        for name in gc.load_catalog_meta()["parts"]:
+        for name in self.meta()["parts"]:
             self.assertTrue(os.path.isfile(os.path.join(self.cache, name)))
 
     def test_catalog_is_split_and_skips_deleted_records(self):
@@ -77,7 +92,7 @@ class Generator(unittest.TestCase):
             gc.main()
 
         titles = []
-        for name in gc.load_catalog_meta()["parts"]:
+        for name in self.meta()["parts"]:
             with zipfile.ZipFile(os.path.join(self.cache, name)) as zf:
                 text = zf.read(zf.namelist()[0]).decode("utf-8")
             rows = list(csv.reader(io.StringIO(text)))
@@ -100,7 +115,7 @@ class Generator(unittest.TestCase):
 
         gc.main()
 
-        (name,) = gc.load_catalog_meta()["parts"]
+        (name,) = self.meta()["parts"]
         with zipfile.ZipFile(os.path.join(self.cache, name)) as zf:
             text = zf.read(zf.namelist()[0]).decode("utf-8")
         solaris, eden = csv.DictReader(io.StringIO(text))
