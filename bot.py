@@ -142,7 +142,7 @@ def open_book_member(match: dict):
         return
 
     try:
-        cf = zipfile.ZipFile(container_path, "r")
+        cf = inpx_common.open_container(container_path)
         member_name = inpx_common.locate_book_member(cf, match["inner_book_name"])
     except Exception as e:
         logger.warning("Failed to open or read container %s: %s", container_path, e)

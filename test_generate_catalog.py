@@ -9,6 +9,7 @@ import zipfile
 from unittest import mock
 
 import generate_catalog as gc
+import inpx_common
 
 
 COMMON = "AUTHOR;GENRE;TITLE;SERIES;SERNO;FILE;SIZE;LIBID;DEL;EXT;DATE;"
@@ -19,6 +20,21 @@ def record(title, deleted="0", tail=("", "fb2-000001-000200.zip", "ru")):
         ["Lem", "sf", title, "", "", "100", "1", "100", deleted, "fb2", "2020-01-01",
          *tail]
     ) + "\r\n"
+
+
+def add_book_files(inpx_path):
+    """Write every record's book file into its container, as a library on disk has them."""
+    names = inpx_common.read_inpx_field_names(inpx_path)
+    folder = inpx_common.field_index_from_names(names, "FOLDER", inpx_common.DEFAULT_FOLDER_INDEX)
+    books = {}
+    for inner, _, line in inpx_common.iter_inpx_lines(inpx_path):
+        rec = inpx_common.parse_inpx_record(line, folder, inner)
+        if rec:
+            books.setdefault(rec["container_relpath"], []).append(rec["inner_book_name"])
+    for relpath, members in books.items():
+        with zipfile.ZipFile(os.path.join(os.path.dirname(inpx_path), relpath), "w") as zf:
+            for member in members:
+                zf.writestr(member, "book")
 
 
 class Generator(unittest.TestCase):
@@ -203,6 +219,7 @@ class Generator(unittest.TestCase):
 
     def test_built_with_the_catalog_and_rebuilt_only_when_it_changes(self):
         self.write_inpx("a.inp", record("Solaris") + record("Gone", deleted="1"))
+        add_book_files(self.inpx)
         gc.main()
         self.assertEqual(self.indexed_titles(), ["Solaris"])
         built = os.stat(gc.SEARCH_INDEX_PATH)
@@ -211,13 +228,35 @@ class Generator(unittest.TestCase):
         self.assertEqual(os.stat(gc.SEARCH_INDEX_PATH).st_ino, built.st_ino)
 
         self.write_inpx("b.inp", record("Eden"), mode="a")
+        add_book_files(self.inpx)
         gc.main()
         self.assertEqual(self.indexed_titles(), ["Solaris", "Eden"])
 
+    def test_rebuilt_when_an_archive_appears_or_changes(self):
+        self.write_inpx("a.inp", record("Solaris"))
+        self.write_inpx("b.inp", record("Eden"), mode="a")
+        lib = os.path.dirname(self.inpx)
+        with zipfile.ZipFile(os.path.join(lib, "a.zip"), "w") as zf:
+            zf.writestr("100.fb2", "book")
+        gc.main()
+        self.assertEqual(self.indexed_titles(), ["Solaris"])  # b.zip not downloaded yet
+
+        with zipfile.ZipFile(os.path.join(lib, "b.zip"), "w") as zf:
+            zf.writestr("100.fb2", "book")
+        gc.main()  # same catalog, new archive
+        self.assertEqual(self.indexed_titles(), ["Solaris", "Eden"])
+
+        with zipfile.ZipFile(os.path.join(lib, "b.zip"), "w") as zf:
+            zf.writestr("other.fb2", "a different, longer book")
+        gc.main()  # the archive changed and lost the book
+        self.assertEqual(self.indexed_titles(), ["Solaris"])
+
     def test_failed_build_keeps_the_old_index_and_retries_next_run(self):
         self.write_inpx("a.inp", record("Solaris"))
+        add_book_files(self.inpx)
         gc.main()
         self.write_inpx("b.inp", record("Eden"), mode="a")
+        add_book_files(self.inpx)
         with mock.patch.object(gc.search_index, "_insert", side_effect=OSError("disk full")):
             with self.assertRaises(OSError):
                 gc.main()

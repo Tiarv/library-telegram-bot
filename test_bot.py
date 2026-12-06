@@ -12,6 +12,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 import bot
+import inpx_common
 from telegram.constants import ParseMode
 from telegram.error import NetworkError, RetryAfter, TimedOut
 
@@ -21,6 +22,21 @@ def record(title, deleted="0", folder=None):
     fields = ["Lem", "sf", title, "", "", "100", "1", "100", deleted, "fb2", "2020-01-01"]
     fields += ["", folder, "ru"] if folder else ["ru", "", ""]
     return "\x04".join(fields) + "\r\n"
+
+
+def add_book_files(inpx_path):
+    """Write every record's book file into its container, as a library on disk has them."""
+    names = inpx_common.read_inpx_field_names(inpx_path)
+    folder = inpx_common.field_index_from_names(names, "FOLDER", inpx_common.DEFAULT_FOLDER_INDEX)
+    books = {}
+    for inner, _, line in inpx_common.iter_inpx_lines(inpx_path):
+        rec = inpx_common.parse_inpx_record(line, folder, inner)
+        if rec:
+            books.setdefault(rec["container_relpath"], []).append(rec["inner_book_name"])
+    for relpath, members in books.items():
+        with zipfile.ZipFile(os.path.join(os.path.dirname(inpx_path), relpath), "w") as zf:
+            for member in members:
+                zf.writestr(member, "book")
 
 
 def fake_update(text):
@@ -379,6 +395,7 @@ class IndexedSearch(Search):
         self.addCleanup(scan_forbidden.stop)
 
     def build_index(self):
+        add_book_files(self.inpx)
         bot.search_index.build(
             bot.SEARCH_INDEX_PATH,
             bot.INPX_FILES,
@@ -404,6 +421,29 @@ class IndexedSearch(Search):
             self.assertEqual(len(matches), 1, query)
 
 
+class OnlyBooksOnDiskAreIndexed(unittest.TestCase):
+    def test_records_whose_book_cannot_be_sent_are_left_out(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            inpx = os.path.join(tmp, "lib.inpx")
+            with zipfile.ZipFile(inpx, "w") as zf:  # no structure.info: container = index name
+                for name, title in [("ok", "Present"), ("nested", "In a folder"),
+                                    ("gone", "No archive"), ("other", "Not in archive"),
+                                    ("broken", "Broken archive")]:
+                    zf.writestr(f"{name}.inp", record(title))
+            for name, member in [("ok", "100.fb2"), ("nested", "dir/100.fb2"), ("other", "999.fb2")]:
+                with zipfile.ZipFile(os.path.join(tmp, f"{name}.zip"), "w") as zf:
+                    zf.writestr(member, "book")
+            with open(os.path.join(tmp, "broken.zip"), "wb") as f:
+                f.write(b"PK\x03\x04 truncated download")
+            index = os.path.join(tmp, "search.db")
+            with self.assertLogs("search_index", "WARNING") as logs:
+                bot.search_index.build(index, [inpx], inpx_common.get_inpx_signatures([inpx]))
+            found, _ = bot.search_index.search(index, [inpx], ["lem"], [], 100)
+        self.assertEqual(sorted(m["title"] for m in found), ["In a folder", "Present"])
+        self.assertTrue(any("gone.zip" in line and "missing" in line for line in logs.output))
+        self.assertTrue(any("broken.zip" in line and "not a readable zip" in line for line in logs.output))
+
+
 class IndexFallback(unittest.TestCase):
     """When the index cannot answer, the scan does, with the same results."""
 
@@ -418,6 +458,7 @@ class IndexFallback(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
         self.write_inpx(record("Solaris"))
+        add_book_files(self.inpx)
         bot.search_index.build(
             self.index, [self.inpx], bot.inpx_common.get_inpx_signatures([self.inpx])
         )

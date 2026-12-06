@@ -7,6 +7,11 @@ full scan otherwise. Trigrams keep the scan's semantics: any casefolded
 substring of 3+ characters is looked up in the index, and every word
 (shorter ones and NOT words included) is then checked on the candidate
 lines exactly like the scan checks them.
+
+Only records whose book file is on disk and readable (the way /get finds
+it) are indexed. The index remembers every container's size and mtime, so
+the nightly job rebuilds it when an archive appears, changes or vanishes,
+not only when a catalog does.
 """
 from __future__ import annotations
 
@@ -16,13 +21,15 @@ import os
 import pathlib
 import sqlite3
 import tempfile
+import zipfile
 
 import inpx_common
 
 logger = logging.getLogger(__name__)
 
-# Bump when the schema or what gets indexed changes (2: no default FOLDER).
-INDEX_VERSION = 2
+# Bump when the schema or what gets indexed changes (2: no default FOLDER,
+# 3: only records whose book file is on disk).
+INDEX_VERSION = 3
 # The trigram tokenizer cannot look up shorter strings.
 MIN_INDEXED_LEN = 3
 _TMP_PREFIX, _TMP_SUFFIX = ".search-", ".db.tmp"
@@ -45,14 +52,34 @@ def _matches_catalogs(con: sqlite3.Connection, sigs: list[dict]) -> bool:
     return row is not None and json.loads(row[0]) == _state(sigs)
 
 
+def _container_sig(inpx_path: str, relpath: str) -> tuple[int, float]:
+    """(size, mtime) of a record's container, (-1, 0.0) when there is none."""
+    real = inpx_common.resolve_container_path(inpx_path, relpath)
+    if not real:
+        return -1, 0.0
+    st = os.stat(real)
+    return st.st_size, st.st_mtime
+
+
 def is_current(path: str, sigs: list[dict]) -> bool:
-    """True if the index at `path` was built from exactly these catalogs."""
+    """
+    True if the index at `path` was built from exactly these catalogs and
+    every container is still as it was then (the bot's search checks only
+    the catalogs: a changed archive is the nightly job's business).
+    """
     if not os.path.isfile(path):
         return False
     try:
         con = _connect_ro(path)
         try:
-            return _matches_catalogs(con, sigs)
+            if not _matches_catalogs(con, sigs):
+                return False
+            paths = dict(con.execute("SELECT id, path FROM src"))
+            for src, relpath, size, mtime in con.execute("SELECT * FROM container"):
+                if _container_sig(paths[src], relpath) != (size, mtime):
+                    logger.info("Container %s changed since the index was built", relpath)
+                    return False
+            return True
         finally:
             con.close()
     except (sqlite3.Error, ValueError) as e:
@@ -98,12 +125,14 @@ def build(path: str, inpx_files: list[str], sigs: list[dict]) -> None:
                 CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT);
                 CREATE TABLE src(id INTEGER PRIMARY KEY, path TEXT, folder_index INTEGER);
                 CREATE TABLE rec(id INTEGER PRIMARY KEY, src INTEGER, inner TEXT, line TEXT);
+                -- size -1: no such file when the index was built
+                CREATE TABLE container(src INTEGER, relpath TEXT, size INTEGER, mtime REAL);
                 CREATE VIRTUAL TABLE fts USING fts5(
                     lc, tokenize = 'trigram case_sensitive 1', content = '', detail = full
                 );
                 """
             )
-            rowid = 0
+            rowid = left_out = 0
             for src_id, inpx_path in enumerate(inpx_files):
                 # shortcut: a structure.info that fails to read while the rest
                 # of the INPX reads fine bakes the default positions in until
@@ -118,10 +147,31 @@ def build(path: str, inpx_files: list[str], sigs: list[dict]) -> None:
                 con.execute(
                     "INSERT INTO src VALUES (?, ?, ?)", (src_id, inpx_path, folder_index)
                 )
+                # relpath -> (member names, member basenames), None if unusable
+                books: dict[str, tuple[set, set] | None] = {}
+
+                def book_on_disk(rec: dict) -> bool:
+                    relpath = rec["container_relpath"]
+                    if relpath not in books:
+                        books[relpath] = _container_members(inpx_path, relpath)
+                        con.execute(
+                            "INSERT INTO container VALUES (?, ?, ?, ?)",
+                            (src_id, relpath, *_container_sig(inpx_path, relpath)),
+                        )
+                    members = books[relpath]
+                    # Like inpx_common.locate_book_member: exact name, then basename.
+                    name = rec["inner_book_name"]
+                    return members is not None and (name in members[0] or name in members[1])
+
                 batch: list[tuple] = []
                 for inner, _, line in inpx_common.iter_inpx_lines(inpx_path):
                     # Deleted records are never found by the search: leave them out.
                     if inpx_common.is_deleted_record(line, del_index):
+                        continue
+                    # Neither are records whose book /get could not send.
+                    rec = inpx_common.parse_inpx_record(line, folder_index, inner)
+                    if not rec or not book_on_disk(rec):
+                        left_out += 1
                         continue
                     rowid += 1
                     batch.append((rowid, src_id, inner, line.rstrip("\r\n")))
@@ -142,13 +192,37 @@ def build(path: str, inpx_files: list[str], sigs: list[dict]) -> None:
         os.chmod(tmp, 0o640)
         os.replace(tmp, path)
         tmp = None
-        logger.info("Search index built: %d records -> %s", rowid, path)
+        logger.info(
+            "Search index built: %d records, %d without a book file on disk left out -> %s",
+            rowid, left_out, path,
+        )
     finally:
         if tmp:
             try:
                 os.remove(tmp)
             except OSError:
                 pass
+
+
+def _container_members(inpx_path: str, relpath: str) -> tuple[set, set] | None:
+    """
+    The member names (whole and basenames) of a record's container, or None
+    when it is missing or not a readable zip. Other read errors propagate:
+    a passing I/O hiccup must fail the build, not drop a whole archive.
+    """
+    real = inpx_common.resolve_container_path(inpx_path, relpath)
+    if not real:
+        logger.warning("Container %s of %s is missing: its records are left out",
+                       relpath, inpx_path)
+        return None
+    try:
+        with inpx_common.open_container(real) as zf:
+            names = zf.namelist()
+    except zipfile.BadZipFile as e:
+        logger.warning("Container %s is not a readable zip (%s): its records are left out",
+                       real, e)
+        return None
+    return set(names), {os.path.basename(n) for n in names}
 
 
 def search(

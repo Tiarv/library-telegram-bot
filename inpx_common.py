@@ -14,9 +14,11 @@ catalog exporter and the diagnostic tools always agree on:
 from __future__ import annotations
 
 import configparser
+import io
 import json
 import logging
 import os
+import struct
 import zipfile
 
 logger = logging.getLogger(__name__)
@@ -342,6 +344,96 @@ def is_deleted_record(line: str, del_index: int | None) -> bool:
 
 
 # --- container member helpers ---
+
+class _PatchedReader(io.RawIOBase):
+    """A read-only file that shows `data` instead of its bytes at `offset`."""
+
+    def __init__(self, f, offset: int, data: bytes):
+        self.f, self.offset, self.data = f, offset, data
+
+    def readable(self):
+        return True
+
+    def seekable(self):
+        return True
+
+    def seek(self, pos, whence=io.SEEK_SET):
+        return self.f.seek(pos, whence)
+
+    def tell(self):
+        return self.f.tell()
+
+    def readinto(self, buffer):
+        start = self.f.tell()
+        n = self.f.readinto(buffer)
+        lo, hi = max(start, self.offset), min(start + n, self.offset + len(self.data))
+        if lo < hi:
+            buffer[lo - start:hi - start] = self.data[lo - self.offset:hi - self.offset]
+        return n
+
+    def close(self):
+        self.f.close()
+        super().close()
+
+
+class _OwningZipFile(zipfile.ZipFile):
+    """A ZipFile on a file object it closes with itself."""
+
+    def __init__(self, fileobj):
+        self._owned = fileobj
+        super().__init__(fileobj)
+
+    def close(self):
+        try:
+            super().close()
+        finally:
+            self._owned.close()
+
+
+def _zip64_record_size_fix(path: str) -> int | None:
+    """
+    Offset of the size field of a zip64 end-of-central-directory record that
+    states its whole length (56) instead of the length after that field (44),
+    as the archiver of some Lib.rus.ec archives over 4 GB wrote it; None if
+    the archive does not have exactly this defect.
+    """
+    size = os.path.getsize(path)
+    with open(path, "rb") as f:
+        f.seek(max(0, size - 4096))
+        start = f.tell()
+        tail = f.read()
+    eocd = tail.rfind(b"PK\x05\x06")
+    locator, record = eocd - 20, eocd - 76  # no zip64 extensible data
+    if record < 0 or tail[locator:locator + 4] != b"PK\x06\x07":
+        return None
+    _, disk, record_offset, disks = struct.unpack("<IIQI", tail[locator:locator + 20])
+    if (tail[record:record + 4] != b"PK\x06\x06" or record_offset != start + record
+            or struct.unpack("<Q", tail[record + 4:record + 12])[0] != 56):
+        return None
+    return start + record + 4
+
+
+def open_container(path: str) -> zipfile.ZipFile:
+    """
+    Open a book container zip for reading. Archives with a mis-sized zip64
+    record (see _zip64_record_size_fix), which zipfile rejects although
+    every other reader takes them, are read with that one field corrected
+    in memory; the file is never changed.
+    """
+    try:
+        return zipfile.ZipFile(path, "r")
+    except zipfile.BadZipFile as e:
+        offset = _zip64_record_size_fix(path)
+        if offset is None:
+            raise
+        logger.debug("Reading %s with its zip64 record size corrected (%s)", path, e)
+    reader = _PatchedReader(open(path, "rb"), offset, struct.pack("<Q", 44))
+    try:
+        return _OwningZipFile(reader)
+    except BaseException:
+        reader.close()
+        raise
+
 
 def locate_book_member(cf: zipfile.ZipFile, inner_book_name: str) -> str | None:
     """

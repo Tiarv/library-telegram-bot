@@ -1,5 +1,7 @@
 """Run with: python3 -m unittest"""
+import io
 import os
+import struct
 import tempfile
 import unittest
 import zipfile
@@ -210,6 +212,49 @@ class IterInpxLines(unittest.TestCase):
         with mock.patch.object(zipfile.ZipFile, "open", broken_a):
             with self.assertRaises(zipfile.BadZipFile):
                 list(ic.iter_inpx_lines(self.inpx))
+
+
+def zip64_ending(record_size: int) -> bytes:
+    """A two-book zip whose ending is rewritten as zip64, like the big Lib.rus.ec
+    archives, with the zip64 record's size field set to `record_size` (44 is
+    right; their archiver wrote 56)."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("1.fb2", "first book")
+        zf.writestr("dir/2.fb2", "second book " * 100)
+    data = buf.getvalue()
+    eocd = data.rfind(b"PK\x05\x06")
+    _, _, _, _, n, cd_size, cd_offset, _ = struct.unpack("<IHHHHIIH", data[eocd:eocd + 22])
+    record = struct.pack("<IQHHIIQQQQ", 0x06064B50, record_size, 45, 45, 0, 0, n, n, cd_size, cd_offset)
+    locator = struct.pack("<IIQI", 0x07064B50, 0, eocd, 1)
+    ending = struct.pack("<IHHHHIIH", 0x06054B50, 0, 0, n, n, cd_size, 0xFFFFFFFF, 0)
+    return data[:eocd] + record + locator + ending
+
+
+class MisSizedZip64Record(unittest.TestCase):
+    def write(self, data):
+        tmp = tempfile.NamedTemporaryFile(suffix=".zip", delete=False)
+        self.addCleanup(os.remove, tmp.name)
+        with tmp:
+            tmp.write(data)
+        return tmp.name
+
+    def test_archive_is_read_with_the_size_corrected(self):
+        good, bad = self.write(zip64_ending(44)), self.write(zip64_ending(56))
+        zipfile.ZipFile(good).close()  # the fixture itself is a valid zip64 archive
+        with self.assertRaisesRegex(zipfile.BadZipFile, "Corrupt zip64"):
+            zipfile.ZipFile(bad)
+        with ic.open_container(bad) as zf:
+            self.assertEqual(ic.locate_book_member(zf, "2.fb2"), "dir/2.fb2")
+            self.assertEqual(zf.read("dir/2.fb2"), b"second book " * 100)
+            self.assertIsNone(zf.testzip())  # every member's CRC checks out
+        with open(bad, "rb") as f:
+            self.assertEqual(f.read(), zip64_ending(56))  # the file is never changed
+
+    def test_other_damage_is_still_refused(self):
+        truncated = self.write(zip64_ending(56)[:-30])
+        with self.assertRaises(zipfile.BadZipFile):
+            ic.open_container(truncated)
 
 
 if __name__ == "__main__":
