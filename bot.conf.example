@@ -31,3 +31,9 @@ search_results_message_delay_seconds = 2.0
 # Only if the model needs it: OpenAI's gpt-5.6 models take tools in chat
 # completions only with reasoning_effort = none (gpt-6 ones not at all).
 #reasoning_effort = none
+# chat (default): /chat/completions, which every compatible endpoint has.
+# responses: OpenAI's /responses, the only way OpenAI's gpt-6 models take tools.
+#api = chat
+# Optional: $ per 1M tokens (input, cached input, output) to log each
+# request's estimated cost next to its token counts. gpt-5.6-luna:
+#prices = 0.20, 0.02, 1.20

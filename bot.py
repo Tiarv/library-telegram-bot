@@ -308,9 +308,11 @@ def load_llm_config(cfg) -> llm_search.Config | None:
             max_steps=llm.getint("max_steps", fallback=8),
             timeout_seconds=llm.getfloat("timeout_seconds", fallback=180.0),
             reasoning_effort=llm.get("reasoning_effort", "").strip(),
+            api=llm.get("api", "chat").strip().lower(),
+            prices=_parse_prices(llm.get("prices", "")),
         )
     except ValueError as e:
-        raise RuntimeError(f"Invalid numeric value in [llm] section: {e}") from e
+        raise RuntimeError(f"Invalid value in [llm] section: {e}") from e
     if not config.model:
         raise RuntimeError("model is missing or empty in [llm] section")
     if not config.base_url.startswith(("https://", "http://")):
@@ -319,7 +321,19 @@ def load_llm_config(cfg) -> llm_search.Config | None:
         raise RuntimeError(f"max_steps must be between 1 and 30 (got {config.max_steps})")
     if config.timeout_seconds <= 0:
         raise RuntimeError("timeout_seconds in [llm] section must be > 0")
+    if config.api not in ("chat", "responses"):
+        raise RuntimeError(f"api in [llm] section must be chat or responses (got {config.api!r})")
     return config
+
+
+def _parse_prices(raw: str) -> tuple[float, float, float] | None:
+    """'0.20, 0.02, 1.20': $ per 1M input, cached input and output tokens."""
+    if not raw.strip():
+        return None
+    prices = [float(p) for p in raw.replace(",", " ").split()]
+    if len(prices) != 3 or any(p < 0 for p in prices):
+        raise ValueError("prices needs three numbers >= 0: input, cached input, output")
+    return prices[0], prices[1], prices[2]
 
 
 def _read_inpx_field_names(inpx_path: str) -> list[str] | None:
@@ -331,6 +345,23 @@ def _read_inpx_field_names(inpx_path: str) -> list[str] | None:
     if raw_names is None:
         return None
     return [name if name else f"Field {i + 1}" for i, name in enumerate(raw_names)]
+
+
+def _field_value(fields: list[str], index: int | None) -> str:
+    return fields[index].strip() if index is not None and len(fields) > index else ""
+
+
+def _with_languages(matches: list[dict]) -> list[dict]:
+    """Set each record's "lang" from its LANG field (one structure.info read per catalog)."""
+    lang_index: dict[str, int | None] = {}
+    for rec in matches:
+        path = rec["inpx_path"]
+        if path not in lang_index:
+            lang_index[path] = inpx_common.find_field_index(
+                path, "LANG", inpx_common.DEFAULT_LANG_INDEX
+            )
+        rec["lang"] = _field_value(rec.get("fields") or [], lang_index[path])
+    return matches
 
 
 def search_in_inpx_records(pattern: str, max_collect: int = 100):
@@ -372,7 +403,7 @@ def search_in_inpx_records(pattern: str, max_collect: int = 100):
         SEARCH_INDEX_PATH, INPX_FILES, positive_needles, negative_needles, max_collect
     )
     if indexed is not None:
-        return indexed[0], indexed[1], failed
+        return _with_languages(indexed[0]), indexed[1], failed
 
     for inpx_path in INPX_FILES:
         if not os.path.isfile(inpx_path):
@@ -389,6 +420,9 @@ def search_in_inpx_records(pattern: str, max_collect: int = 100):
         )
         folder_index = inpx_common.field_index_from_names(
             names, "FOLDER", inpx_common.DEFAULT_FOLDER_INDEX
+        )
+        lang_index = inpx_common.field_index_from_names(
+            names, "LANG", inpx_common.DEFAULT_LANG_INDEX
         )
 
         try:
@@ -422,6 +456,7 @@ def search_in_inpx_records(pattern: str, max_collect: int = 100):
                     **parsed,
                     "inpx_path": inpx_path,
                     "index_inner_name": index_inner_name,
+                    "lang": _field_value(parsed["fields"], lang_index),
                 }
                 matches.append(record)
         except Exception as e:
@@ -830,6 +865,9 @@ async def send_matches_list(
         # Base text WITHOUT index – index will be a clickable link
         base_plain = f"{author} — {title}"
         ext_disp = ext if len(ext) <= 24 else ext[:23] + "…"
+        # Editions of one book often differ only in language: show it.
+        lang = (rec.get("lang") or "").strip()[:8]
+        lang_html = f"{html.escape(lang)} " if lang else ""
 
         # Deep-link for /info
         info_deeplink = f"https://t.me/{BOT_USERNAME}?start=info_{search_id}_{idx}"
@@ -839,11 +877,11 @@ async def send_matches_list(
         if ext != "<?>":
             get_deeplink = f"https://t.me/{BOT_USERNAME}?start=get_{search_id}_{idx}"
             ext_html = (
-                f'[<a href="{html.escape(get_deeplink)}">'
+                f'[{lang_html}<a href="{html.escape(get_deeplink)}">'
                 f"{html.escape(ext_disp)}</a>]"
             )
         else:
-            ext_html = f"[{html.escape(ext_disp)}]"
+            ext_html = f"[{lang_html}{html.escape(ext_disp)}]"
 
         fixed_len = len(index_html) + len(ext_html) + 2
         base_html = html.escape(
@@ -1162,18 +1200,7 @@ def _ask_search(query: str) -> list[dict]:
     """The catalog search as /ask's model sees it (runs in a worker thread)."""
     # shortcut: catalogs that failed to read are left out silently here; the
     # model just sees fewer records. Tell the user if that ever matters.
-    matches = dedupe_and_sort_matches(search_in_inpx_records(query, LLM_SEARCH_COLLECT)[0])
-    # The model needs each edition's language to offer Russian and English ones.
-    lang_index: dict[str, int | None] = {}
-    for rec in matches:
-        path = rec["inpx_path"]
-        if path not in lang_index:
-            lang_index[path] = inpx_common.find_field_index(
-                path, "LANG", inpx_common.DEFAULT_LANG_INDEX
-            )
-        i, fields = lang_index[path], rec.get("fields") or []
-        rec["lang"] = fields[i].strip() if i is not None and len(fields) > i else ""
-    return matches
+    return dedupe_and_sort_matches(search_in_inpx_records(query, LLM_SEARCH_COLLECT)[0])
 
 
 async def run_ask(message, key: tuple[int, int] | None, request: str) -> None:
@@ -1234,6 +1261,15 @@ async def run_ask(message, key: tuple[int, int] | None, request: str) -> None:
                 await status.delete()
             except TelegramError:
                 pass
+
+        used = result.usage
+        logger.info(
+            "/ask done in %.1f s: %d model calls, %d input tokens (%d cached), "
+            "%d output tokens%s, %d records",
+            time.monotonic() - started, used.calls, used.input, used.cached, used.output,
+            f", ~${used.cost(LLM_CONFIG.prices):.4f}" if LLM_CONFIG.prices else "",
+            len(result.records) + result.dropped,
+        )
 
         text = result.answer or "Модель не дала текстового ответа."
         if result.dropped:

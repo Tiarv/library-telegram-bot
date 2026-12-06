@@ -294,6 +294,7 @@ class Search(unittest.TestCase):
         matches, _, _ = bot.search_in_inpx_records("solaris")
         self.assertEqual([m["title"] for m in matches], ["Solaris"])
         self.assertEqual(matches[0]["container_relpath"], "fb2-000001-000200.zip")
+        self.assertEqual(matches[0]["lang"], "ru")  # field 12 by default
 
     def test_rating_is_not_taken_for_the_container(self):
         # Default layout ...;LANG;LIBRATE: field 13 is the rating, not a folder.
@@ -312,6 +313,7 @@ class Search(unittest.TestCase):
         )
         matches, _, _ = bot.search_in_inpx_records("solaris")
         self.assertEqual(matches[0]["container_relpath"], "arch.zip")
+        self.assertEqual(matches[0]["lang"], "ru")  # field 14 per structure.info
 
     def test_and_and_not_filters(self):
         self.write_inpx(
@@ -769,6 +771,18 @@ class ResultList(unittest.IsolatedAsyncioTestCase):
         for idx in range(1, 201):
             self.assertIn(f">{idx})</a>", everything)
 
+    async def test_language_is_shown_next_to_the_format(self):
+        matches = [{"author": "Лем", "title": "Solaris", "ext": "fb2", "lang": "en"},
+                   {"author": "Лем", "title": "Солярис", "ext": "fb2", "lang": "<b>"},
+                   {"author": "Лем", "title": "Солярис", "ext": "fb2"}]
+        message = SimpleNamespace(reply_text=mock.AsyncMock())
+        with mock.patch.multiple(bot, BOT_USERNAME="testbot", SEARCH_RESULTS_MESSAGE_DELAY_SECONDS=0):
+            await bot.send_matches_list(message, matches, False, "aaaaaaaa", header_prefix="Matches")
+        lines = message.reply_text.await_args.args[0].splitlines()[1:]
+        self.assertRegex(lines[0], r"Solaris \[en <a href=.*>fb2</a>\]$")
+        self.assertRegex(lines[1], r"Солярис \[&lt;b&gt; <a href=")  # catalog text is escaped
+        self.assertRegex(lines[2], r"Солярис \[<a href=.*>fb2</a>\]$")
+
 
     async def send_short_list(self, outcomes):
         """Send a one-message list; `outcomes` are the results of each send."""
@@ -987,8 +1001,13 @@ class Ask(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(parse("[bot]\n"))
         self.assertIsNone(parse("[llm]\nmodel = m\n"))  # no key: /ask off
         self.assertEqual(parse("[llm]\napi_key = k\nmodel = m\n").base_url, "https://api.openai.com/v1")
+        full = parse("[llm]\napi_key = k\nmodel = m\napi = Responses\nprices = 0.2, 0.02 1.2\n")
+        self.assertEqual((full.api, full.prices), ("responses", (0.2, 0.02, 1.2)))
         for bad in ("api_key = k\n", "api_key = k\nmodel = m\nmax_steps = 0\n",
-                    "api_key = k\nmodel = m\nbase_url = file:///x\n"):
+                    "api_key = k\nmodel = m\nbase_url = file:///x\n",
+                    "api_key = k\nmodel = m\napi = soap\n",
+                    "api_key = k\nmodel = m\nprices = 1, 2\n",
+                    "api_key = k\nmodel = m\nprices = 1, -2, 3\n"):
             with self.assertRaises(RuntimeError, msg=bad):
                 parse("[llm]\n" + bad)
 

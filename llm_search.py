@@ -152,9 +152,31 @@ class Config:
     model: str
     max_steps: int = 8
     timeout_seconds: float = 180.0
-    # Sent only when set: some models (e.g. OpenAI's gpt-6 family) accept
-    # tools in chat completions only with reasoning_effort "none".
+    # Sent only when set: OpenAI's gpt-5.6 models take tools in chat
+    # completions only with reasoning_effort "none".
     reasoning_effort: str = ""
+    api: str = "chat"  # or "responses" (OpenAI's /responses)
+    # $ per 1M tokens (input, cached input, output), for the cost in the log.
+    prices: tuple[float, float, float] | None = None
+
+
+@dataclass
+class Usage:
+    calls: int = 0
+    input: int = 0  # cached tokens included
+    cached: int = 0
+    output: int = 0  # reasoning tokens included
+
+    def add(self, used: tuple[int, int, int]) -> None:
+        self.calls += 1
+        self.input += used[0] or 0
+        self.cached += used[1] or 0
+        self.output += used[2] or 0
+
+    def cost(self, prices: tuple[float, float, float]) -> float:
+        p_input, p_cached, p_output = prices
+        return ((self.input - self.cached) * p_input + self.cached * p_cached
+                + self.output * p_output) / 1e6
 
 
 @dataclass
@@ -163,6 +185,7 @@ class Result:
     records: list[dict] = field(default_factory=list)
     external: list[tuple[str, str]] = field(default_factory=list)  # (title, url)
     dropped: int = 0  # picks left out of `records` by MAX_PICKS
+    usage: Usage = field(default_factory=Usage)
 
 
 class LLMError(Exception):
@@ -288,13 +311,10 @@ def describe_record(record_id: int, rec: dict) -> str:
     return f"{record_id} | " + " | ".join(columns)
 
 
-async def _chat(client: httpx.AsyncClient, cfg: Config, messages: list, tool_choice) -> dict:
-    body = {"model": cfg.model, "messages": messages, "tools": TOOLS, "tool_choice": tool_choice}
-    if cfg.reasoning_effort:
-        body["reasoning_effort"] = cfg.reasoning_effort
+async def _post(client: httpx.AsyncClient, cfg: Config, path: str, body: dict) -> dict:
     try:
         response = await client.post(
-            cfg.base_url.rstrip("/") + "/chat/completions",
+            cfg.base_url.rstrip("/") + path,
             headers={"Authorization": f"Bearer {cfg.api_key}"},
             json=body,
             timeout=cfg.timeout_seconds,
@@ -305,9 +325,99 @@ async def _chat(client: httpx.AsyncClient, cfg: Config, messages: list, tool_cho
         logger.warning("LLM endpoint answered %s: %s", response.status_code, response.text[:500])
         raise LLMError(f"модель ответила ошибкой {response.status_code}")
     try:
-        return response.json()["choices"][0]["message"]
-    except (ValueError, KeyError, IndexError, TypeError) as e:
+        data = response.json()
+    except ValueError as e:
         raise LLMError("непонятный ответ модели") from e
+    if not isinstance(data, dict):
+        raise LLMError("непонятный ответ модели")
+    return data
+
+
+# A model turn: (text, [(call_id, tool name, JSON arguments)], (input, cached, output) tokens)
+Turn = tuple[str, list[tuple], tuple[int, int, int]]
+
+
+class _ChatCompletions:
+    """The conversation as /chat/completions keeps it: resent whole every turn."""
+
+    def __init__(self, cfg: Config, request: str):
+        self.cfg = cfg
+        self.messages: list = [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": request},
+        ]
+
+    async def ask(self, client: httpx.AsyncClient, must_finish: bool) -> Turn:
+        choice = {"type": "function", "function": {"name": "finish"}} if must_finish else "auto"
+        body = {"model": self.cfg.model, "messages": self.messages, "tools": TOOLS,
+                "tool_choice": choice}
+        if self.cfg.reasoning_effort:
+            body["reasoning_effort"] = self.cfg.reasoning_effort
+        data = await _post(client, self.cfg, "/chat/completions", body)
+        try:
+            message = data["choices"][0]["message"]
+            calls = message.get("tool_calls") or []
+            parsed = [(c.get("id"), c["function"].get("name"), c["function"].get("arguments"))
+                      for c in calls]
+            u = data.get("usage") or {}
+            used = (u.get("prompt_tokens", 0),
+                    (u.get("prompt_tokens_details") or {}).get("cached_tokens", 0),
+                    u.get("completion_tokens", 0))
+        except (KeyError, IndexError, TypeError, AttributeError) as e:
+            raise LLMError("непонятный ответ модели") from e
+        if calls:
+            self.messages.append({"role": "assistant", "content": message.get("content"),
+                                  "tool_calls": calls})
+        return message.get("content") or "", parsed, used
+
+    def tool_output(self, call_id, output: str) -> None:
+        self.messages.append({"role": "tool", "tool_call_id": call_id, "content": output})
+
+
+class _Responses:
+    """
+    OpenAI's /responses: the server keeps the conversation (previous_response_id)
+    and each turn sends only the new tool outputs. Some models (OpenAI's gpt-6
+    family) take tools only here.
+    """
+
+    TOOLS = [{"type": "function", **tool["function"]} for tool in TOOLS]
+
+    def __init__(self, cfg: Config, request: str):
+        self.cfg = cfg
+        self.previous: str | None = None
+        self.input: list = [{"role": "user", "content": request}]
+
+    async def ask(self, client: httpx.AsyncClient, must_finish: bool) -> Turn:
+        choice = {"type": "function", "name": "finish"} if must_finish else "auto"
+        # instructions are not carried over by previous_response_id: send them every turn.
+        body = {"model": self.cfg.model, "instructions": SYSTEM_PROMPT, "input": self.input,
+                "tools": self.TOOLS, "tool_choice": choice}
+        if self.previous:
+            body["previous_response_id"] = self.previous
+        if self.cfg.reasoning_effort:
+            body["reasoning"] = {"effort": self.cfg.reasoning_effort}
+        data = await _post(client, self.cfg, "/responses", body)
+        try:
+            self.previous = data["id"]
+            calls, text = [], []
+            for item in data.get("output") or []:
+                if item.get("type") == "function_call":
+                    calls.append((item.get("call_id"), item.get("name"), item.get("arguments")))
+                elif item.get("type") == "message":
+                    text += [c.get("text") or "" for c in item.get("content") or []
+                             if c.get("type") == "output_text"]
+            u = data.get("usage") or {}
+            used = (u.get("input_tokens", 0),
+                    (u.get("input_tokens_details") or {}).get("cached_tokens", 0),
+                    u.get("output_tokens", 0))
+        except (KeyError, TypeError, AttributeError) as e:
+            raise LLMError("непонятный ответ модели") from e
+        self.input = []
+        return "".join(text), calls, used
+
+    def tool_output(self, call_id, output: str) -> None:
+        self.input.append({"type": "function_call_output", "call_id": call_id, "output": output})
 
 
 async def run(
@@ -322,15 +432,13 @@ async def run(
     (it runs in a worker thread) returning record dicts; `progress(text)`
     reports each step. Raises LLMError when the endpoint fails.
     """
+    conversation = (_Responses if cfg.api == "responses" else _ChatCompletions)(cfg, request)
+    usage = Usage()
     shown: dict[int, dict] = {}  # id -> record the model has seen
     # One id per book file, however many searches show it: otherwise the
     # same edition could be picked twice under two ids.
     id_of: dict[tuple, int] = {}
     fetched: set[str] = set()  # URLs the model actually opened
-    messages: list = [
-        {"role": "system", "content": SYSTEM_PROMPT},
-        {"role": "user", "content": request},
-    ]
 
     async def report(text: str) -> None:
         if progress:
@@ -379,26 +487,21 @@ async def run(
             if isinstance(item, dict) and item.get("url") in fetched:
                 external.append((str(item.get("title") or item["url"]), item["url"]))
         return Result(answer.strip(), picked[:MAX_PICKS], external[:MAX_EXTERNAL],
-                      max(0, len(picked) - MAX_PICKS))
+                      max(0, len(picked) - MAX_PICKS), usage)
 
     tools = {"search_catalog": search_catalog, "fetch_page": open_page}
     for step in range(cfg.max_steps):
-        last = step == cfg.max_steps - 1
         # The last step must answer with what it has instead of searching on.
-        choice = {"type": "function", "function": {"name": "finish"}} if last else "auto"
-        message = await _chat(client, cfg, messages, choice)
-        calls = message.get("tool_calls") or []
+        text, calls, used = await conversation.ask(client, must_finish=step == cfg.max_steps - 1)
+        usage.add(used)
         if not calls:
-            return Result((message.get("content") or "").strip())
-        messages.append({"role": "assistant", "content": message.get("content"),
-                         "tool_calls": calls})
-        for call in calls:
-            name = (call.get("function") or {}).get("name")
+            return Result(text.strip(), usage=usage)
+        for call_id, name, arguments in calls:
             try:
-                args = json.loads(call["function"].get("arguments") or "{}")
+                args = json.loads(arguments or "{}")
                 if not isinstance(args, dict):
                     raise ValueError
-            except (ValueError, KeyError, TypeError):
+            except (ValueError, TypeError):
                 args = None
             if name == "finish" and args is not None:
                 return finish(args)
@@ -408,5 +511,5 @@ async def run(
                 output = await tools[name](args)
             else:
                 output = f"error: unknown tool {name!r}"
-            messages.append({"role": "tool", "tool_call_id": call.get("id"), "content": output})
+            conversation.tool_output(call_id, output)
     raise LLMError("модель не дала ответа")

@@ -35,7 +35,10 @@ class FakeWorld:
             reply = self.replies.pop(0)
             if isinstance(reply, int):
                 return httpx.Response(reply, text="boom")
-            return httpx.Response(200, json={"choices": [{"message": reply}]})
+            if request.url.path.endswith("/responses"):
+                return httpx.Response(200, json=reply)
+            message, usage = reply if isinstance(reply, tuple) else (reply, None)
+            return httpx.Response(200, json={"choices": [{"message": message}], "usage": usage})
         self.page_requests.append(str(request.url))
         status, headers, body = self.pages[str(request.url)]
         return httpx.Response(status, headers=headers, text=body)
@@ -133,6 +136,58 @@ class Loop(unittest.IsolatedAsyncioTestCase):
     async def test_endpoint_error(self):
         with self.assertRaises(llm_search.LLMError):
             await FakeWorld([500]).run()
+
+
+class UsageAndResponsesApi(unittest.IsolatedAsyncioTestCase):
+    async def test_tokens_are_summed_and_priced(self):
+        usage = {"prompt_tokens": 1000, "prompt_tokens_details": {"cached_tokens": 400},
+                 "completion_tokens": 100}
+        world = FakeWorld([
+            (call("search_catalog", {"queries": ["лем"]}), usage),
+            (call("finish", {"answer": "ok", "record_ids": [1]}), usage),
+        ])
+        used = (await world.run()).usage
+        self.assertEqual((used.calls, used.input, used.cached, used.output), (2, 2000, 800, 200))
+        # 1200 uncached at $1, 800 cached at $0.10, 200 output at $10 per 1M
+        self.assertAlmostEqual(used.cost((1.0, 0.10, 10.0)), 0.00328)
+
+    async def test_responses_api_keeps_the_conversation_on_the_server(self):
+        def response(rid, name, args):
+            return {"id": rid, "output": [
+                {"type": "reasoning", "summary": []},
+                {"type": "function_call", "call_id": f"call-{rid}", "name": name,
+                 "arguments": json.dumps(args)}],
+                "usage": {"input_tokens": 500, "input_tokens_details": {"cached_tokens": 0},
+                          "output_tokens": 50}}
+
+        cfg = llm_search.Config(**{**CFG.__dict__, "api": "responses", "max_steps": 2,
+                                   "reasoning_effort": "low"})
+        world = FakeWorld([
+            response("r1", "search_catalog", {"queries": ["лем"]}),
+            response("r2", "finish", {"answer": "ok", "record_ids": [1]}),
+        ])
+        result = await world.run(cfg=cfg)
+        self.assertEqual(result.records, [SOLARIS])
+        self.assertEqual(result.usage.calls, 2)
+        first, second = world.llm_requests
+        self.assertEqual(first["input"], [{"role": "user", "content": "как Солярис"}])
+        self.assertEqual(first["tools"][0]["name"], "search_catalog")  # flat tool format
+        self.assertEqual(first["reasoning"], {"effort": "low"})
+        self.assertEqual(first["tool_choice"], "auto")
+        self.assertNotIn("previous_response_id", first)
+        self.assertEqual(second["previous_response_id"], "r1")
+        self.assertEqual([i["type"] for i in second["input"]], ["function_call_output"])
+        self.assertEqual(second["input"][0]["call_id"], "call-r1")
+        self.assertIn("1 | Лем,Станислав | Солярис", second["input"][0]["output"])
+        self.assertEqual(second["tool_choice"], {"type": "function", "name": "finish"})
+        self.assertEqual(second["instructions"], llm_search.SYSTEM_PROMPT)
+
+    async def test_responses_api_plain_text_answer(self):
+        cfg = llm_search.Config(**{**CFG.__dict__, "api": "responses"})
+        reply = {"id": "r1", "output": [{"type": "message", "content": [
+            {"type": "output_text", "text": "Ничего"}]}]}
+        result = await FakeWorld([reply]).run(cfg=cfg)
+        self.assertEqual(result.answer, "Ничего")
 
 
 class Ranking(unittest.TestCase):
