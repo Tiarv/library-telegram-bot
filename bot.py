@@ -885,13 +885,20 @@ async def check_inpx(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         return
 
     # E.g. the library disk is not mounted: that is not "не найдено".
-    if not any(os.path.isfile(p) for p in INPX_FILES):
+    missing = [os.path.basename(p) for p in INPX_FILES if not os.path.isfile(p)]
+    if len(missing) == len(INPX_FILES):
         await message.reply_text("Каталог недоступен. Попробуйте позже.")
         return
 
     # A pasted long text must still fit into one message.
     shown = pattern if len(pattern) <= 200 else pattern[:199] + "…"
-    await message.reply_text(f"⌛ Ищу: {shown}\n")
+    partial = (
+        f"⚠️ Часть каталога недоступна ({', '.join(missing)}): "
+        "поиск идёт только по остальным.\n"
+        if missing
+        else ""
+    )
+    await message.reply_text(f"{partial}⌛ Ищу: {shown}\n")
 
     matches, truncated = await asyncio.to_thread(
         search_in_inpx_records,
@@ -1429,12 +1436,22 @@ async def export_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
                 f"Size: {format_mb(size)}"
             )
 
+            async def send_part() -> None:
+                await message.reply_document(document=f, filename=name, caption=caption)
+
             try:
-                await message.reply_document(
-                    document=f,
-                    filename=name,
-                    caption=caption,
-                )
+                try:
+                    await send_part()
+                except RetryAfter as e:
+                    # One retry, as late as Telegram asks for (see
+                    # _send_html_chunk, which does the same for result lists).
+                    await asyncio.sleep(e.retry_after)
+                    f.seek(0)  # the failed upload left the file at its end
+                    await send_part()
+                except NetworkError:
+                    await asyncio.sleep(SEND_RETRY_DELAY_SECONDS)
+                    f.seek(0)
+                    await send_part()
             except Exception as e:
                 logger.error("Failed to send catalog part %s: %s", name, e)
                 await message.reply_text(
@@ -1494,8 +1511,9 @@ def main() -> None:
     application = (
         ApplicationBuilder()
         .token(BOT_TOKEN)
-        # One slow search/conversion/upload must not block other users.
-        .concurrent_updates(True)
+        # One slow search/conversion/upload must not block other users, but
+        # a flood of messages must not spawn unbounded catalog scans either.
+        .concurrent_updates(4)
         .post_init(post_init)
         .build()
     )

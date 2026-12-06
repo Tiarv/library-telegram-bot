@@ -1,6 +1,7 @@
 """Run with: python3 -m unittest (needs python-telegram-bot installed)"""
 import functools
 import os
+import subprocess
 import tempfile
 import unittest
 import zipfile
@@ -9,7 +10,7 @@ from unittest import mock
 
 import bot
 from telegram.constants import ParseMode
-from telegram.error import RetryAfter, TimedOut
+from telegram.error import NetworkError, RetryAfter, TimedOut
 
 
 def record(title, deleted="0", folder=None):
@@ -73,6 +74,19 @@ class LibraryGone(unittest.IsolatedAsyncioTestCase):
             await bot.check_inpx(update, SimpleNamespace(args=None))
         self.assertIn("недоступен", update.effective_message.reply_text.await_args[0][0])
 
+    async def test_partially_missing_catalog_searches_the_rest_with_a_warning(self):
+        update = fake_update("lem")
+        with mock.patch.object(
+            bot, "INPX_FILES", [__file__, "/nonexistent/lib.inpx"]
+        ), mock.patch.object(
+            bot, "search_in_inpx_records", return_value=([], False)
+        ) as search:
+            await bot.check_inpx(update, SimpleNamespace(args=None))
+        search.assert_called_once()
+        first_reply = update.effective_message.reply_text.await_args_list[0].args[0]
+        self.assertIn("lib.inpx", first_reply)
+        self.assertIn("Ищу", first_reply)
+
 
 class LongQuery(unittest.IsolatedAsyncioTestCase):
     async def test_very_long_query_is_still_searched(self):
@@ -109,6 +123,44 @@ class Dump(unittest.IsolatedAsyncioTestCase):
             ):
                 await bot.export_cmd(update, None)
         self.assertEqual(sent, names)
+
+
+class DumpRetry(unittest.IsolatedAsyncioTestCase):
+    async def dump_once(self, error):
+        """Send a one-part catalog whose first upload attempt raises `error`."""
+        with tempfile.TemporaryDirectory() as cache:
+            name = "catalog-part01-old.csv.zip"
+            with open(os.path.join(cache, name), "w") as f:
+                f.write(name)
+            attempts = []
+
+            async def reply_document(document, filename, caption):
+                attempts.append(document.read().decode())
+                if len(attempts) == 1:
+                    raise error
+
+            update = fake_update("/dump")
+            update.effective_message.reply_document = reply_document
+            with mock.patch.multiple(
+                bot,
+                CACHE_DIR=cache,
+                CATALOG_META_PATH=os.path.join(cache, "catalog_meta.json"),
+            ), mock.patch.object(bot.asyncio, "sleep", mock.AsyncMock()) as sleep:
+                await bot.export_cmd(update, None)
+                return name, attempts, sleep
+
+    async def test_network_error_is_retried_with_the_whole_file(self):
+        name, attempts, sleep = await self.dump_once(NetworkError("reset"))
+        # both attempts read the full file: the retry started from byte 0
+        self.assertEqual(attempts, [name, name])
+        delays = [call.args[0] for call in sleep.await_args_list]
+        self.assertEqual(delays, [bot.SEND_RETRY_DELAY_SECONDS])
+
+    async def test_flood_limit_retry_waits_as_long_as_telegram_answers(self):
+        name, attempts, sleep = await self.dump_once(RetryAfter(7))
+        self.assertEqual(attempts, [name, name])
+        delays = [call.args[0] for call in sleep.await_args_list]
+        self.assertEqual(delays, [7])
 
 
 class Caption(unittest.TestCase):
@@ -269,6 +321,66 @@ class Extract(unittest.TestCase):
             bot.extract_book_for_match(self.match, max_bytes=len(self.BOOK) - 1)
         self.assertEqual(cm.exception.size, len(self.BOOK))
         self.assertEqual(os.listdir(self.tmp), [])
+
+
+class Convert(unittest.TestCase):
+    """extract_and_convert_to_format: subprocess call and temp cleanup."""
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        lib = os.path.join(self.dir.name, "lib")
+        self.tmp = os.path.join(self.dir.name, "tmp")
+        os.makedirs(lib)
+        os.makedirs(self.tmp)
+        with zipfile.ZipFile(os.path.join(lib, "arch.zip"), "w") as zf:
+            zf.writestr("100.fb2", b"hello book!")
+        self.match = {
+            "inpx_path": os.path.join(lib, "lib.inpx"),
+            "container_relpath": "arch.zip",
+            "inner_book_name": "100.fb2",
+            "index_inner_name": "a.inp",
+        }
+        patcher = mock.patch.object(tempfile, "tempdir", self.tmp)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_success_returns_converted_file_and_cleans_the_original(self):
+        with mock.patch.object(
+            bot.subprocess, "run", return_value=SimpleNamespace(returncode=0, stderr="")
+        ) as run:
+            out_path, out_name = bot.extract_and_convert_to_format(self.match, "epub")
+        self.assertEqual(out_name, "100.epub")
+        cmd = run.call_args[0][0]
+        self.assertEqual(cmd[0], "ebook-convert")
+        self.assertEqual(cmd[2], out_path)
+        self.assertEqual(
+            run.call_args[1]["timeout"], bot.EBOOK_CONVERT_TIMEOUT_SECONDS
+        )
+        # the extracted original is gone; only the converted file is left
+        self.assertEqual(os.listdir(self.tmp), [os.path.basename(out_path)])
+
+    def test_failures_leave_no_temp_files(self):
+        cases = [
+            ("ebook-convert refuses", {"return_value": SimpleNamespace(returncode=1, stderr="")}),
+            ("ebook-convert times out", {"side_effect": subprocess.TimeoutExpired(cmd="ebook-convert", timeout=1)}),
+            ("calibre not installed", {"side_effect": FileNotFoundError()}),
+        ]
+        for label, run_kwargs in cases:
+            with self.subTest(case=label):
+                with mock.patch.object(bot.subprocess, "run", **run_kwargs):
+                    self.assertEqual(
+                        bot.extract_and_convert_to_format(self.match, "epub"),
+                        (None, None),
+                    )
+                self.assertEqual(os.listdir(self.tmp), [])
+
+    def test_invalid_format_is_refused_before_extraction(self):
+        with mock.patch.object(bot, "extract_book_for_match", side_effect=AssertionError):
+            self.assertEqual(
+                bot.extract_and_convert_to_format(self.match, "../evil"),
+                (None, None),
+            )
 
 
 class ResultList(unittest.IsolatedAsyncioTestCase):

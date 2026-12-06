@@ -162,6 +162,10 @@ def inpx_columns(inpx_path: str) -> List[str]:
     Names are formula-sanitised: structure.info is third-party data,
     exactly like the record values.
     """
+    # shortcut: decompresses the whole INPX a second time (the write pass
+    # reads it again); merging the passes would need positional rows (which
+    # break by-name column mapping across libraries) or the whole catalog
+    # buffered on disk. Runs only when a catalog changed, at 03:15.
     max_fields = 0
     for _, _, line in inpx_common.iter_inpx_lines(inpx_path):
         parts = inpx_common.split_record(line)
