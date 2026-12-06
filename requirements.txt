@@ -1,4 +1,4 @@
-# python-telegram-bot v21.x is what bot.py is written and tested against.
-# v20+ is required (async handlers); pin the minor series to avoid
-# surprise API changes.
-python-telegram-bot~=21.9
+# python-telegram-bot v22.x is what bot.py is written and tested against.
+# v21.x fails to start on Python 3.14 (no implicit event loop); pin the minor
+# series to avoid surprise API changes.
+python-telegram-bot~=22.8

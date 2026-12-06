@@ -622,7 +622,7 @@ class Convert(unittest.TestCase):
                 with open(f"/proc/{pid}/stat") as f:
                     if f.read().split(") ")[1][0] == "Z":
                         break
-            except FileNotFoundError:
+            except (FileNotFoundError, ProcessLookupError):  # gone mid-read
                 break
             time.sleep(0.05)
         else:
