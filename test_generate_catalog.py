@@ -278,7 +278,7 @@ class Generator(unittest.TestCase):
                 gc.main()
         index_dir = os.path.dirname(gc.SEARCH_INDEX_PATH)
         self.assertEqual(os.listdir(index_dir), ["search.db"])  # no temp left behind
-        self.assertIsNone(self.indexed_titles())  # old index, no longer current
+        self.assertEqual(self.indexed_titles(), ["Solaris"])  # the old index, without Eden
 
         gc.main()  # the CSV is valid by now; the index alone is rebuilt
         self.assertEqual(self.indexed_titles(), ["Solaris", "Eden"])

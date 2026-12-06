@@ -16,7 +16,6 @@ Another telegram bot that provides interface to INPX-based libraries
 * `/ask`: a free-form request ("something like Roadside Picnic, but about the sea",
   "The Master and Margarita", a misspelled title) answered by an LLM that runs its own
   catalog searches (see "/ask" below)
-* `dupe-checker.py`: CLI diagnostic that reports exact duplicate records across the configured catalogs
 
 
 ## Commands
@@ -38,8 +37,10 @@ finds nothing and `/ask` is configured, a button offers to ask the LLM instead.
 
 `generate_catalog.py` (hourly via `generate-catalog.timer`) rebuilds the index only when
 a catalog or one of its archives changed. For ~2 M catalog records it takes about
-4 minutes and 1.1 GB of disk. Until it is built, or after a catalog changed, searches
-scan the catalogs instead: same results without the rules below, but seconds per search.
+4 minutes and 1.1 GB of disk. After a catalog changed, searches use the old index until
+the next run rebuilds it (records added since show up then). Until it is first built, or
+after the list of catalogs changed, searches scan the catalogs instead: same results
+without the rules below, but seconds per search.
 
 What the index holds:
 
@@ -48,10 +49,10 @@ What the index holds:
   (Flibusta was forked from Lib.rus.ec; a library may come as several INPX files) is
   kept from the first catalog in `inpx_files` whose copy is on disk. Different
   versions of a book (other sizes) stay separate editions.
-* Deleted records (DEL = 1) only when no undeleted record has the same author and
-  title: those are books the library took off its site (often on a copyright
-  complaint) whose file is still in the archive. Lists mark them `снята`.
-  Deleted records with an undeleted twin are replaced versions and stay hidden.
+* Deleted records (DEL = 1) only when no undeleted record with its book file on disk
+  has the same author and title: those are books the library took off its site (often
+  on a copyright complaint) whose file is still in the archive. Lists mark them `снята`.
+  Deleted records with such an undeleted twin are replaced versions and stay hidden.
 
 The CSV export (`/dump`) lists every record of every catalog, minus replaced versions.
 

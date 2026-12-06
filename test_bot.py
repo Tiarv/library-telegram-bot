@@ -512,6 +512,22 @@ class BooksTakenOffTheSite(unittest.TestCase):
         self.assertEqual(sorted((m["title"].strip(), m["withdrawn"]) for m in found),
                          [("EDEN", False), ("Fiasco", True)])
 
+    def test_a_twin_without_its_file_replaces_nothing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            catalogs = []
+            for name, records in [("flibusta", record("Eden", deleted="1")),
+                                  ("librusec", record("Eden"))]:
+                os.makedirs(os.path.join(tmp, name))
+                inpx = os.path.join(tmp, name, "lib.inpx")
+                with zipfile.ZipFile(inpx, "w") as zf:
+                    zf.writestr("a.inp", records)
+                catalogs.append(inpx)
+            add_book_files(catalogs[0])  # only the deleted copy's archive is here
+            index = os.path.join(tmp, "search.db")
+            bot.search_index.build(index, catalogs, inpx_common.get_inpx_signatures(catalogs))
+            found, _ = bot.search_index.search(index, catalogs, ["lem"], [], 100)
+        self.assertEqual([(m["title"], m["withdrawn"]) for m in found], [("Eden", True)])
+
     async def _list_lines(self, matches):
         message = SimpleNamespace(reply_text=mock.AsyncMock())
         with mock.patch.multiple(bot, BOT_USERNAME="testbot", SEARCH_RESULTS_MESSAGE_DELAY_SECONDS=0):
@@ -555,10 +571,19 @@ class IndexFallback(unittest.TestCase):
     def titles(self, query):
         return [m["title"] for m in bot.search_in_inpx_records(query)[0]]
 
-    def test_catalog_changed_after_the_build(self):
+    def test_changed_catalog_is_answered_by_the_old_index_until_the_rebuild(self):
         self.write_inpx(record("Solaris") + record("Solaris Two"))
         os.utime(self.inpx, (1, 1))  # a new mtime even on coarse clocks
-        self.assertEqual(self.titles("solaris"), ["Solaris", "Solaris Two"])
+        with mock.patch.object(bot.inpx_common, "iter_inpx_lines", side_effect=AssertionError):
+            self.assertEqual(self.titles("solaris"), ["Solaris"])
+
+    def test_another_catalog_list(self):
+        other = os.path.join(self.dir.name, "other", "lib.inpx")
+        os.makedirs(os.path.dirname(other))
+        with zipfile.ZipFile(other, "w") as zf:
+            zf.writestr("a.inp", record("Solaris Two"))
+        with mock.patch.object(bot, "INPX_FILES", [self.inpx, other]):
+            self.assertEqual(self.titles("solaris"), ["Solaris", "Solaris Two"])
 
     def test_only_words_too_short_to_look_up(self):
         with mock.patch.object(bot.search_index, "_connect_ro", side_effect=AssertionError):
@@ -1153,7 +1178,7 @@ class Ask(unittest.IsolatedAsyncioTestCase):
                 zf.writestr("b.inp", record("Солярис"))  # LANG is field 12 by default
             with mock.patch.object(bot, "INPX_FILES", [declared, default]), \
                     mock.patch.object(bot, "SEARCH_INDEX_PATH", os.path.join(tmp, "none.db")):
-                found = {r["title"]: r["lang"] for r in bot._ask_search("lem")}
+                found = {r["title"]: r["lang"] for r in bot._ask_search("lem")[0]}
         self.assertEqual(found, {"Solaris": "pl", "Солярис": "ru"})
 
     async def test_not_configured(self):

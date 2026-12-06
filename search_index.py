@@ -2,19 +2,22 @@
 SQLite FTS5 trigram index over the configured INPX catalogs.
 
 generate_catalog.py builds it next to the CSV catalog; the bot's search
-uses it while it still matches the catalogs on disk and falls back to the
-full scan otherwise. Trigrams keep the scan's semantics: any casefolded
+uses it while it was built from the configured catalog list (also from
+older versions of those catalogs, until the hourly job rebuilds it) and
+falls back to the full scan otherwise. Trigrams keep the scan's semantics: any casefolded
 substring of 3+ characters is looked up in the index, and every word
 (shorter ones and NOT words included) is then checked on the candidate
 lines exactly like the scan checks them.
 
 Only records whose book file is on disk and readable (the way /get finds
 it) are indexed. Deleted records are left out when another, undeleted
-record has the same author and title (a replaced version), and indexed
+record with its book file on disk has the same author and title (a
+replaced version), and indexed
 as "withdrawn" otherwise: taken off the library's site, file still here.
 The same file in several catalogs (same author, title, format and size:
 Flibusta was forked from Lib.rus.ec, and a library can come as several
-INPX files) is indexed once, from the first catalog whose copy is on disk. The index remembers every container's size and mtime, so
+INPX files) is indexed once, from the first catalog whose copy is on disk.
+The index remembers every container's size and mtime, so
 the hourly job rebuilds it when an archive appears, changes or vanishes,
 not only when a catalog does.
 """
@@ -34,8 +37,9 @@ logger = logging.getLogger(__name__)
 
 # Bump when the schema or what gets indexed changes (2: no default FOLDER,
 # 3: only records whose book file is on disk, 4: books taken off the site,
-# 5: one record per file across catalogs).
-INDEX_VERSION = 5
+# 5: one record per file across catalogs, 6: a replacement counts only with
+# its book file on disk).
+INDEX_VERSION = 6
 # The trigram tokenizer cannot look up shorter strings.
 MIN_INDEXED_LEN = 3
 _TMP_PREFIX, _TMP_SUFFIX = ".search-", ".db.tmp"
@@ -53,9 +57,9 @@ def _connect_ro(path: str) -> sqlite3.Connection:
     return sqlite3.connect(uri, uri=True)
 
 
-def _matches_catalogs(con: sqlite3.Connection, sigs: list[dict]) -> bool:
+def _built_from(con: sqlite3.Connection) -> dict | None:
     row = con.execute("SELECT value FROM meta WHERE key = 'state'").fetchone()
-    return row is not None and json.loads(row[0]) == _state(sigs)
+    return json.loads(row[0]) if row else None
 
 
 def _container_sig(inpx_path: str, relpath: str) -> tuple[int, float]:
@@ -70,15 +74,16 @@ def _container_sig(inpx_path: str, relpath: str) -> tuple[int, float]:
 def is_current(path: str, sigs: list[dict]) -> bool:
     """
     True if the index at `path` was built from exactly these catalogs and
-    every container is still as it was then (the bot's search checks only
-    the catalogs: a changed archive is the hourly job's business).
+    every container is still as it was then (the bot's search only needs
+    the same catalog list: a changed catalog or archive is the hourly job's
+    business).
     """
     if not os.path.isfile(path):
         return False
     try:
         con = _connect_ro(path)
         try:
-            if not _matches_catalogs(con, sigs):
+            if _built_from(con) != _state(sigs):
                 return False
             paths = dict(con.execute("SELECT id, path FROM src"))
             for src, relpath, size, mtime in con.execute("SELECT * FROM container"):
@@ -101,19 +106,13 @@ def _insert(con: sqlite3.Connection, batch: list[tuple]) -> None:
     )
 
 
-def build(
-    path: str, inpx_files: list[str], sigs: list[dict], undeleted: set[int] | None = None
-) -> None:
+def build(path: str, inpx_files: list[str], sigs: list[dict]) -> None:
     """
     Build the index into a temp file and rename it over `path`. Raises on
     any read or write error; the previous index then stays in place.
     `sigs` must be taken before the catalogs are read: a catalog changed
     during the build then leaves an index that no longer matches it.
-    `undeleted` is inpx_common.undeleted_title_keys(inpx_files), computed
-    here when not given.
     """
-    if undeleted is None:
-        undeleted = inpx_common.undeleted_title_keys(inpx_files)
     directory = os.path.dirname(os.path.abspath(path))
     os.makedirs(directory, mode=0o770, exist_ok=True)
     # Leftovers of a hard-killed build; nothing else would remove them.
@@ -145,9 +144,7 @@ def build(
                 );
                 """
             )
-            rowid = left_out = replaced = withdrawn = same_file = 0
-            # (author, title, ext, size) of every record indexed so far, as hashes
-            indexed_files: set[int] = set()
+            catalogs = []  # (src id, path, DEL index, FOLDER index)
             for src_id, inpx_path in enumerate(inpx_files):
                 # shortcut: a structure.info that fails to read while the rest
                 # of the INPX reads fine bakes the default positions in until
@@ -159,37 +156,55 @@ def build(
                 folder_index = inpx_common.field_index_from_names(
                     names, "FOLDER", inpx_common.DEFAULT_FOLDER_INDEX
                 )
+                catalogs.append((src_id, inpx_path, del_index, folder_index))
                 con.execute(
                     "INSERT INTO src VALUES (?, ?, ?)", (src_id, inpx_path, folder_index)
                 )
-                # relpath -> (member names, member basenames), None if unusable
-                books: dict[str, tuple[set, set] | None] = {}
 
-                def book_on_disk(rec: dict) -> bool:
-                    relpath = rec["container_relpath"]
-                    if relpath not in books:
-                        books[relpath] = _container_members(inpx_path, relpath)
-                        con.execute(
-                            "INSERT INTO container VALUES (?, ?, ?, ?)",
-                            (src_id, relpath, *_container_sig(inpx_path, relpath)),
-                        )
-                    members = books[relpath]
-                    # Like inpx_common.locate_book_member: exact name, then basename.
-                    name = rec["inner_book_name"]
-                    return members is not None and (name in members[0] or name in members[1])
-
-                batch: list[tuple] = []
+            def records(inpx_path, del_index, folder_index):
+                """(index file, line, deleted, parsed record) of every usable record."""
                 for inner, _, line in inpx_common.iter_inpx_lines(inpx_path):
-                    deleted = inpx_common.is_deleted_record(line, del_index)
                     rec = inpx_common.parse_inpx_record(line, folder_index, inner)
-                    if not rec:
-                        continue
+                    if rec:
+                        yield inner, line, inpx_common.is_deleted_record(line, del_index), rec
+
+            # (catalog, relpath) -> (member names, member basenames), None if unusable
+            books: dict[tuple[str, str], tuple[set, set] | None] = {}
+
+            def book_on_disk(src_id: int, inpx_path: str, rec: dict) -> bool:
+                relpath = rec["container_relpath"]
+                if (inpx_path, relpath) not in books:
+                    books[inpx_path, relpath] = _container_members(inpx_path, relpath)
+                    con.execute(
+                        "INSERT INTO container VALUES (?, ?, ?, ?)",
+                        (src_id, relpath, *_container_sig(inpx_path, relpath)),
+                    )
+                members = books[inpx_path, relpath]
+                # Like inpx_common.locate_book_member: exact name, then basename.
+                name = rec["inner_book_name"]
+                return members is not None and (name in members[0] or name in members[1])
+
+            # A deleted record is a replaced version only if a record replacing
+            # it can be sent: without that file the deleted copy is the book here.
+            undeleted = {
+                inpx_common.title_key(rec["author"], rec["title"])
+                for src_id, inpx_path, del_index, folder_index in catalogs
+                for _, _, deleted, rec in records(inpx_path, del_index, folder_index)
+                if not deleted and book_on_disk(src_id, inpx_path, rec)
+            }
+
+            rowid = left_out = replaced = withdrawn = same_file = 0
+            # (author, title, ext, size) of every record indexed so far, as hashes
+            indexed_files: set[int] = set()
+            for src_id, inpx_path, del_index, folder_index in catalogs:
+                batch: list[tuple] = []
+                for inner, line, deleted, rec in records(inpx_path, del_index, folder_index):
                     # A deleted version replaced by another would only add a duplicate.
                     if deleted and inpx_common.title_key(rec["author"], rec["title"]) in undeleted:
                         replaced += 1
                         continue
                     # Records whose book /get could not send are never shown.
-                    if not book_on_disk(rec):
+                    if not book_on_disk(src_id, inpx_path, rec):
                         left_out += 1
                         continue
                     # Checked only now: a copy without its file must never hide one with it.
@@ -267,16 +282,14 @@ def search(
     Search like bot.search_in_inpx_records, from the index. Takes the
     casefolded words of inpx_common.tokenize_query and returns
     (matches, truncated), or None when the index cannot answer: no word
-    is long enough to look up, or the index is missing, unreadable or
-    built from other catalogs than the ones on disk now.
+    is long enough to look up, a catalog is missing, or the index is
+    missing, unreadable or built from another catalog list.
     """
     looked_up = [n for n in positive if len(n) >= MIN_INDEXED_LEN]
     if not looked_up:
         return None
-    try:
-        sigs = inpx_common.get_inpx_signatures(inpx_files)
-    except OSError:
-        return None  # a catalog is missing: the scan reports it
+    if not all(os.path.isfile(p) for p in inpx_files):
+        return None  # the scan reports the missing catalog
     if not os.path.isfile(path):
         logger.info("No search index at %s; scanning the catalogs", path)
         return None
@@ -284,8 +297,14 @@ def search(
     try:
         con = _connect_ro(path)
         try:
-            if not _matches_catalogs(con, sigs):
-                logger.info("Search index is outdated; scanning the catalogs")
+            state = _built_from(con)
+            # shortcut: an index built from older versions of these catalogs
+            # still answers, without the records added since, until the hourly
+            # job rebuilds it: a scan takes ~15 s a search, too slow for /ask's
+            # many searches. Start the job when a catalog changes if that hour matters.
+            if (not state or state["version"] != INDEX_VERSION
+                    or [e["path"] for e in state["inpx_files"]] != inpx_files):
+                logger.info("Search index is from another catalog list; scanning the catalogs")
                 return None
             sources = {
                 sid: (p, folder) for sid, p, folder in con.execute("SELECT * FROM src")
@@ -316,6 +335,6 @@ def search(
             return matches, False
         finally:
             con.close()
-    except (sqlite3.Error, ValueError) as e:
+    except (sqlite3.Error, ValueError, KeyError, TypeError) as e:
         logger.warning("Search index %s failed (%s); scanning the catalogs", path, e)
         return None

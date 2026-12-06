@@ -248,8 +248,8 @@ def load_config() -> None:
 
     ALLOWED_USER_IDS = set(ids)
 
-    # INPX files: parsed by the shared module so that bot.py,
-    # generate_catalog.py and dupe-checker.py always agree on the file set.
+    # INPX files: parsed by the shared module so that bot.py and
+    # generate_catalog.py always agree on the file set.
     INPX_FILES = inpx_common.load_inpx_files(section)
 
     # Optional tunable parameters (override defaults if present)
@@ -391,10 +391,11 @@ def search_in_inpx_records(pattern: str, max_collect: int = 100):
     (see inpx_common.find_field_index).
 
     The search index built hourly by generate_catalog.py answers in
-    milliseconds (see search_index.py). Without a current index (not
-    built yet, or a catalog changed since), or when every word is
-    shorter than the index can look up, the catalogs are scanned whole
-    instead, which takes seconds.
+    milliseconds (see search_index.py), also while it is from older
+    versions of the catalogs. Without a usable index (not built yet, or
+    built from another catalog list), or when every word is shorter than
+    the index can look up, the catalogs are scanned whole instead, which
+    takes seconds.
 
     Returns (matches, truncated, failed); truncated is True only when the
     catalogs hold more than max_collect matching records, and failed
@@ -1216,11 +1217,13 @@ async def show_all_results_callback(
     )
 
 
-def _ask_search(query: str) -> list[dict]:
-    """The catalog search as /ask's model sees it (runs in a worker thread)."""
+def _ask_search(query: str) -> tuple[list[dict], bool]:
+    """The catalog search as /ask's model sees it (runs in a worker thread):
+    (records, truncated)."""
     # shortcut: catalogs that failed to read are left out silently here; the
     # model just sees fewer records. Tell the user if that ever matters.
-    return dedupe_and_sort_matches(search_in_inpx_records(query, LLM_SEARCH_COLLECT)[0])
+    matches, truncated, _ = search_in_inpx_records(query, LLM_SEARCH_COLLECT)
+    return dedupe_and_sort_matches(matches), truncated
 
 
 async def run_ask(message, key: tuple[int, int] | None, request: str) -> None:

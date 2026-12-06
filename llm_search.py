@@ -464,12 +464,13 @@ async def run(
     request: str,
     cfg: Config,
     client: httpx.AsyncClient,
-    search: Callable[[str], list[dict]],
+    search: Callable[[str], tuple[list[dict], bool]],
     progress: Callable[[str], Awaitable[None]] | None = None,
 ) -> Result:
     """
     Answer `request`. `search(query)` is the bot's blocking catalog search
-    (it runs in a worker thread) returning record dicts; `progress(text)`
+    (it runs in a worker thread) returning (record dicts, truncated):
+    truncated when the catalog holds more than it returned; `progress(text)`
     reports each step. Raises LLMError when the endpoint fails.
     """
     conversation = (_Responses if cfg.api == "responses" else _ChatCompletions)(cfg, request)
@@ -492,8 +493,13 @@ async def run(
         await report("🔎 Ищу в каталоге: " + "; ".join(queries))
         out = []
         for query in queries:
-            records = rank_for_query(query, await asyncio.to_thread(search, query))
-            lines = [f'query "{query}": {len(records)} found'
+            found, truncated = await asyncio.to_thread(search, query)
+            records = rank_for_query(query, found)
+            # Only the first records in catalog order are ranked: the model must
+            # know the book may be among the rest.
+            lines = [f'query "{query}": '
+                     + (f"over {len(records)} found, only {len(records)} ranked: add words"
+                        if truncated else f"{len(records)} found")
                      + (f", first {RESULTS_PER_QUERY} shown" if len(records) > RESULTS_PER_QUERY else "")]
             for rec in records[:RESULTS_PER_QUERY]:
                 file_key = (rec.get("inpx_path"), rec.get("container_relpath"),

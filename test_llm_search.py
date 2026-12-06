@@ -43,7 +43,7 @@ class FakeWorld:
         status, headers, body = self.pages[str(request.url)]
         return httpx.Response(status, headers=headers, text=body)
 
-    async def run(self, request="как Солярис", cfg=CFG, search=lambda q: [SOLARIS], progress=None):
+    async def run(self, request="как Солярис", cfg=CFG, search=lambda q: ([SOLARIS], False), progress=None):
         async def resolve(host):
             return ADDRESSES.get(host) or await real_resolve(host)
 
@@ -76,15 +76,24 @@ class Loop(unittest.IsolatedAsyncioTestCase):
             call("search_catalog", {"queries": ["a", "b", "c"]}),
             call("finish", {"answer": "ok", "record_ids": [1, 2, 3]}),
         ])
-        search = lambda q: [dict(SOLARIS, inner_book_name=q)]  # one distinct file per query
+        search = lambda q: ([dict(SOLARIS, inner_book_name=q)], False)  # one distinct file per query
         with mock.patch.object(llm_search, "MAX_PICKS", 2):
             result = await world.run(search=search)
         self.assertEqual((len(result.records), result.dropped), (2, 1))
 
+    async def test_model_is_told_when_a_search_was_cut(self):
+        world = FakeWorld([
+            call("search_catalog", {"queries": ["кристи"]}),
+            call("finish", {"answer": "ok", "record_ids": []}),
+        ])
+        await world.run(search=lambda q: ([SOLARIS], True))
+        self.assertIn('query "кристи": over 1 found, only 1 ranked: add words',
+                      world.tool_outputs()[0])
+
     async def test_a_book_file_keeps_its_id_across_searches(self):
         def search(query):  # a fresh dict per search, like the real one
             return [dict(SOLARIS, inpx_path="a.inpx", container_relpath="c.zip",
-                         inner_book_name=f"{query}.fb2" if query == "other" else "1.fb2")]
+                         inner_book_name=f"{query}.fb2" if query == "other" else "1.fb2")], False
 
         world = FakeWorld([
             call("search_catalog", {"queries": ["солярис", "лем", "other"]}),

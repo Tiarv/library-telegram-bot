@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import csv
 import fcntl
-import functools
 import json
 import logging
 import os
@@ -296,9 +295,10 @@ def generate_catalog_parts(
             source_name = "/".join(inpx_path.split(os.sep)[-2:])
             cols = columns[inpx_path]
 
-            # Deleted records like the bot's search index has them: replaced
-            # versions are left out, books taken off the site are kept (their
-            # DEL column says so). `undeleted`: inpx_common.undeleted_title_keys.
+            # Replaced versions are left out, books taken off the site are kept
+            # (their DEL column says so). Unlike the search index, which lists
+            # only books on disk, any undeleted twin counts as the replacement.
+            # `undeleted`: inpx_common.undeleted_title_keys.
             del_index = inpx_common.find_field_index(
                 inpx_path, "DEL", inpx_common.DEFAULT_DEL_INDEX
             )
@@ -357,13 +357,13 @@ def generate_catalog_parts(
     return part_paths
 
 
-def update_search_index(inpx_files: List[str], sigs: List[Dict[str, Any]], undeleted) -> None:
+def update_search_index(inpx_files: List[str], sigs: List[Dict[str, Any]]) -> None:
     """Rebuild the bot's search index if the catalogs changed since it was built."""
     if search_index.is_current(SEARCH_INDEX_PATH, sigs):
         logger.info("Search index is already current.")
         return
     logger.info("Building the search index...")
-    search_index.build(SEARCH_INDEX_PATH, inpx_files, sigs, undeleted())
+    search_index.build(SEARCH_INDEX_PATH, inpx_files, sigs)
 
 
 # --- Main entry point ---
@@ -405,13 +405,11 @@ def regenerate(inpx_files: List[str]) -> None:
 
     # os.stat raises for a vanished file: that must fail the run anyway.
     sigs = inpx_common.get_inpx_signatures(inpx_files)
-    # One pass over every catalog, only if the CSV or the index is rebuilt.
-    undeleted = functools.cache(lambda: inpx_common.undeleted_title_keys(inpx_files))
 
     meta = inpx_common.load_catalog_meta(CATALOG_META_PATH)
     if catalog_cache_is_valid(meta, sigs):
         logger.info("Catalog cache is already valid.")
-        update_search_index(inpx_files, sigs, undeleted)
+        update_search_index(inpx_files, sigs)
         return
 
     logger.info("Catalog cache is missing or outdated; regenerating...")
@@ -420,7 +418,9 @@ def regenerate(inpx_files: List[str]) -> None:
     before = os.listdir(CACHE_DIR) if os.path.isdir(CACHE_DIR) else []
     generation_stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
     try:
-        part_paths = generate_catalog_parts(inpx_files, generation_stamp, undeleted())
+        part_paths = generate_catalog_parts(
+            inpx_files, generation_stamp, inpx_common.undeleted_title_keys(inpx_files)
+        )
         if not part_paths:
             logger.error("Failed to generate any catalog parts.")
             sys.exit(1)
@@ -441,7 +441,7 @@ def regenerate(inpx_files: List[str]) -> None:
     # Only now, with the new catalog and metadata in place, remove parts
     # left over from previous generations (or failed runs).
     cleanup_old_parts(meta["parts"])
-    update_search_index(inpx_files, sigs, undeleted)
+    update_search_index(inpx_files, sigs)
     logger.info("Done.")
 
 

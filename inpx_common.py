@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """
-Shared INPX handling for bot.py, generate_catalog.py and dupe-checker.py.
+Shared INPX handling for bot.py, generate_catalog.py and search_index.py.
 
 Keeping one implementation here makes sure that the bot's search, the
-catalog exporter and the diagnostic tools always agree on:
+catalog exporter and the search index always agree on:
 
   * how bot.conf is parsed (which INPX files are configured)
   * how INPX bytes are decoded (utf-8 first, cp1251 fallback)
@@ -352,8 +352,9 @@ def title_key(author: str, title: str) -> int:
 
 def undeleted_title_keys(inpx_files: list[str]) -> set[int]:
     """
-    title_key of every undeleted record in these catalogs. A deleted record
-    with one of these keys is a version replaced by another and stays hidden;
+    title_key of every undeleted record in these catalogs (for the CSV
+    export). A deleted record with one of these keys is a version replaced
+    by another and stays hidden;
     one without was taken off its library's site (often on a copyright
     complaint) and is shown, marked. The keys are hashes, valid only in the
     process that computed them. Errors propagate like iter_inpx_lines'.
