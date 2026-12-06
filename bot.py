@@ -13,7 +13,10 @@ import signal
 import subprocess
 import html
 
+import httpx
+
 import inpx_common
+import llm_search
 import search_index
 from telegram.error import BadRequest, NetworkError, RetryAfter, TelegramError
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, BotCommand
@@ -49,6 +52,19 @@ BOT_USERNAME: str | None = None
 # search_id is embedded in result links/buttons so that links from an older
 # search cannot silently resolve against a newer one.
 MATCH_CACHE: dict[tuple[int, int], tuple[list[dict], bool, str]] = {}
+
+# /ask (llm_search.py): None unless bot.conf has an [llm] section with a key.
+LLM_CONFIG: llm_search.Config | None = None
+# Catalog records collected per /ask search query, before the model sees
+# the first llm_search.RESULTS_PER_QUERY of them.
+LLM_SEARCH_COLLECT = 200
+# Longer requests are cut: every word is sent to the model on each step.
+LLM_MAX_REQUEST_CHARS = 2000
+# (chat_id, user_id) with an /ask running: one at a time per user.
+ASK_BUSY: set[tuple[int, int]] = set()
+# (chat_id, user_id) -> (token, query) of the last empty /find, for its
+# "ask the AI" button: callback_data is limited to 64 bytes.
+PENDING_ASK: dict[tuple[int, int], tuple[str, str]] = {}
 
 # ebook-convert is CPU- and memory-hungry: never run two at once.
 CONVERT_LOCK = asyncio.Lock()
@@ -192,6 +208,7 @@ def load_config() -> None:
     global ALLOWED_USER_IDS, INPX_FILES, BOT_TOKEN
     global MAX_MATCH_COLLECT, MAX_MATCH_DISPLAY
     global CHECK_CONFIRM_THRESHOLD, SEARCH_RESULTS_MESSAGE_DELAY_SECONDS
+    global LLM_CONFIG
 
     section = inpx_common.read_bot_section(
         os.path.join(os.path.dirname(os.path.abspath(__file__)), "bot.conf")
@@ -263,11 +280,41 @@ def load_config() -> None:
             f"(got {SEARCH_RESULTS_MESSAGE_DELAY_SECONDS})"
         )
 
+    LLM_CONFIG = load_llm_config(section.parser)
+
     logger.info(
-        "Config loaded: %d allowed users, %d INPX files",
+        "Config loaded: %d allowed users, %d INPX files, /ask %s",
         len(ALLOWED_USER_IDS),
         len(INPX_FILES),
+        f"via {LLM_CONFIG.model}" if LLM_CONFIG else "off",
     )
+
+
+def load_llm_config(cfg) -> llm_search.Config | None:
+    """The optional [llm] section; without an api_key /ask stays off."""
+    if not cfg.has_section("llm") or not cfg["llm"].get("api_key", "").strip():
+        return None
+    llm = cfg["llm"]
+    try:
+        config = llm_search.Config(
+            base_url=llm.get("base_url", "https://api.openai.com/v1").strip(),
+            api_key=llm["api_key"].strip(),
+            model=llm.get("model", "").strip(),
+            max_steps=llm.getint("max_steps", fallback=8),
+            timeout_seconds=llm.getfloat("timeout_seconds", fallback=180.0),
+            reasoning_effort=llm.get("reasoning_effort", "").strip(),
+        )
+    except ValueError as e:
+        raise RuntimeError(f"Invalid numeric value in [llm] section: {e}") from e
+    if not config.model:
+        raise RuntimeError("model is missing or empty in [llm] section")
+    if not config.base_url.startswith(("https://", "http://")):
+        raise RuntimeError("base_url in [llm] section must be an http(s) URL")
+    if not 1 <= config.max_steps <= 30:
+        raise RuntimeError(f"max_steps must be between 1 and 30 (got {config.max_steps})")
+    if config.timeout_seconds <= 0:
+        raise RuntimeError("timeout_seconds in [llm] section must be > 0")
+    return config
 
 
 def _read_inpx_field_names(inpx_path: str) -> list[str] | None:
@@ -627,6 +674,7 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "/info <n>          Показывает данные о книге по номеру #n из поиска.\n"
         "/compare a b       Сравнить данные о книгах #n1 и #n2 из поиска.\n"
         "/dump              Полный каталог всех книг (CSV в zip).\n"
+        "/ask <запрос>      Поиск с ИИ по описанию своими словами (если настроен).\n"
         "/help              Показать эту справку.\n"
     )
 
@@ -978,9 +1026,16 @@ async def check_inpx(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     if not matches:
         # Typed /get n must not reach back into an older search.
         key = _cache_key_from_update(update)
+        markup = None
         if key is not None:
             MATCH_CACHE.pop(key, None)
-        await message.reply_text("не найдено")
+            if LLM_CONFIG is not None:
+                token = secrets.token_hex(4)
+                PENDING_ASK[key] = (token, pattern)
+                markup = InlineKeyboardMarkup(
+                    [[InlineKeyboardButton("🤖 Спросить ИИ", callback_data=f"ask_llm:{token}")]]
+                )
+        await message.reply_text("не найдено", reply_markup=markup)
         return
 
     matches = dedupe_and_sort_matches(matches)
@@ -1023,9 +1078,13 @@ async def check_inpx(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     )
 
 
-async def show_all_results_callback(
-    update: Update, context: ContextTypes.DEFAULT_TYPE
-) -> None:
+async def _take_button(update: Update):
+    """
+    Accept a tap on one of our inline buttons and remove the button.
+    Returns the message it was attached to, or None when the tap must be
+    ignored (no access, message too old, or a second tap that raced the
+    first one).
+    """
     query = update.callback_query
     user = query.from_user if query else None
     if not user or user.id not in ALLOWED_USER_IDS:
@@ -1034,11 +1093,11 @@ async def show_all_results_callback(
                 await query.answer("Нет доступа", show_alert=True)
             except TelegramError:
                 pass
-        return
+        return None
 
     # Old/inaccessible messages: query.message is None and we cannot
     # reply into the chat, so answer the callback itself.
-    message = query.message if query else None
+    message = query.message
     if message is None:
         try:
             await query.answer(
@@ -1047,21 +1106,31 @@ async def show_all_results_callback(
             )
         except TelegramError:
             pass
-        return
+        return None
 
     try:
         await query.answer()
     except TelegramError:
         pass
 
-    # One list per button: a second tap that raced the first finds the
+    # One action per button: a second tap that raced the first finds the
     # button already gone (Telegram answers BadRequest) and stops here.
     try:
         await query.edit_message_reply_markup(reply_markup=None)
     except BadRequest:
-        return
+        return None
     except TelegramError:
-        pass  # the list still matters more than the button
+        pass  # the action still matters more than the button
+    return message
+
+
+async def show_all_results_callback(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> None:
+    message = await _take_button(update)
+    if message is None:
+        return
+    query = update.callback_query
 
     key = _cache_key_from_update(update)
     cached = MATCH_CACHE.get(key) if key is not None else None
@@ -1082,6 +1151,111 @@ async def show_all_results_callback(
         search_id=search_id,
         header_prefix="Все совпадения",
     )
+
+
+def _ask_search(query: str) -> list[dict]:
+    """The catalog search as /ask's model sees it (runs in a worker thread)."""
+    # shortcut: catalogs that failed to read are left out silently here; the
+    # model just sees fewer records. Tell the user if that ever matters.
+    matches = dedupe_and_sort_matches(search_in_inpx_records(query, LLM_SEARCH_COLLECT)[0])
+    # The model needs each edition's language to offer Russian and English ones.
+    lang_index: dict[str, int | None] = {}
+    for rec in matches:
+        path = rec["inpx_path"]
+        if path not in lang_index:
+            lang_index[path] = inpx_common.find_field_index(
+                path, "LANG", inpx_common.DEFAULT_LANG_INDEX
+            )
+        i, fields = lang_index[path], rec.get("fields") or []
+        rec["lang"] = fields[i].strip() if i is not None and len(fields) > i else ""
+    return matches
+
+
+async def run_ask(message, key: tuple[int, int] | None, request: str) -> None:
+    """Answer a free-form request with the LLM (see llm_search.py)."""
+    if LLM_CONFIG is None:
+        await message.reply_text("Поиск с ИИ не настроен (нет секции [llm] в bot.conf).")
+        return
+    if key is None:
+        return
+    if key in ASK_BUSY:
+        await message.reply_text("Предыдущий запрос к ИИ ещё выполняется, подождите.")
+        return
+    ASK_BUSY.add(key)
+    try:
+        status = await message.reply_text("🤔 Думаю…")
+
+        async def progress(text: str) -> None:
+            try:
+                await status.edit_text(text[:TELEGRAM_MAX_MESSAGE_LEN])
+            except TelegramError:
+                pass  # progress is cosmetic
+
+        try:
+            async with asyncio.timeout(LLM_CONFIG.timeout_seconds):
+                async with httpx.AsyncClient() as client:
+                    result = await llm_search.run(
+                        request[:LLM_MAX_REQUEST_CHARS], LLM_CONFIG, client, _ask_search, progress
+                    )
+        except TimeoutError:
+            await message.reply_text("ИИ не успел ответить. Повторите или уточните запрос.")
+            return
+        except llm_search.LLMError as e:
+            await message.reply_text(f"Не удалось получить ответ ИИ: {e}.")
+            return
+        finally:
+            try:
+                await status.delete()
+            except TelegramError:
+                pass
+
+        text = result.answer or "Модель не дала текстового ответа."
+        if result.external:
+            text += "\n\nВнешние источники (не проверены):\n" + "\n".join(
+                f"• {title} — {url}" for title, url in result.external
+            )
+        await send_long_text(message, text)
+        if result.records:
+            search_id = secrets.token_hex(4)
+            MATCH_CACHE[key] = (result.records, False, search_id)
+            await send_matches_list(
+                message,
+                result.records,
+                truncated=False,
+                search_id=search_id,
+                header_prefix="Подобрано",
+            )
+    finally:
+        ASK_BUSY.discard(key)
+
+
+async def ask_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = update.effective_message
+    if message is None:
+        return
+    request = " ".join(context.args or []).strip()
+    if not request:
+        await message.reply_text(
+            "Опишите, что хотите найти, например:\n"
+            "  /ask что-нибудь как «Пикник на обочине», но про море"
+        )
+        return
+    await run_ask(message, _cache_key_from_update(update), request)
+
+
+async def ask_llm_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """The "ask the AI" button under an empty /find: same query, via /ask."""
+    message = await _take_button(update)
+    if message is None:
+        return
+    key = _cache_key_from_update(update)
+    pending = PENDING_ASK.get(key) if key is not None else None
+    token = (update.callback_query.data or "").partition(":")[2]
+    if not pending or pending[0] != token:
+        await message.reply_text("Этот запрос устарел. Повторите поиск.")
+        return
+    del PENDING_ASK[key]
+    await run_ask(message, key, pending[1])
 
 
 async def pickfmt(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1597,6 +1771,8 @@ async def post_init(application: Application) -> None:
         BotCommand("compare", "Сравнить данные двух книг по их номерам в поиске"),
         BotCommand("dump", "Получить полный каталог"),
     ]
+    if LLM_CONFIG is not None:
+        commands.append(BotCommand("ask", "Поиск с ИИ по описанию своими словами"))
     await application.bot.set_my_commands(commands)
 
     global BOT_USERNAME
@@ -1643,11 +1819,15 @@ def add_handlers(application: Application) -> None:
         )
     )
     application.add_handler(
+        CommandHandler("ask", ask_cmd, filters=allowed_users_filter)
+    )
+    application.add_handler(
         CallbackQueryHandler(
             show_all_results_callback,
             pattern="^show_all_results",
         )
     )
+    application.add_handler(CallbackQueryHandler(ask_llm_callback, pattern="^ask_llm:"))
 
     # Log every update
     application.add_handler(

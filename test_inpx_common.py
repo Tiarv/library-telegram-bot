@@ -84,7 +84,7 @@ class FieldIndex(unittest.TestCase):
 
 class Records(unittest.TestCase):
     def test_parse_normal_record(self):
-        rec = ic.parse_inpx_record(RECORD)
+        rec = ic.parse_inpx_record(RECORD, folder_index=12)  # FOLDER per structure.info
         self.assertEqual(
             (rec["author"], rec["title"], rec["lib_id"], rec["ext"]),
             ("Lem", "Solaris", "100", "fb2"),
@@ -101,7 +101,9 @@ class Records(unittest.TestCase):
         self.assertIsNone(ic.parse_inpx_record(RECORD.replace("\x04fb2\x04", "\x04\x04")))
 
     def test_extension_is_not_added_twice(self):
-        rec = ic.parse_inpx_record(RECORD.replace("\x04100\x041\x04", "\x04book.FB2\x041\x04", 1))
+        rec = ic.parse_inpx_record(
+            RECORD.replace("\x04100\x041\x04", "\x04book.FB2\x041\x04", 1), folder_index=12
+        )
         self.assertEqual(rec["inner_book_name"], "book.FB2")
 
     def test_deleted_flag(self):

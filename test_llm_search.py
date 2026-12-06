@@ -1,0 +1,177 @@
+"""Run with: python3 -m unittest"""
+import json
+import unittest
+from unittest import mock
+
+import httpx
+
+import llm_search
+
+CFG = llm_search.Config(base_url="https://llm.test/v1", api_key="k", model="m", max_steps=4)
+SOLARIS = {"author": "Лем,Станислав:", "title": "Солярис", "ext": "fb2", "lang": "ru",
+           "fields": ["Лем,Станислав:", "sf:", "Солярис", "", "0"]}
+# Fake DNS: everything public except evil.test.
+ADDRESSES = {"books.test": ["93.184.216.34"], "evil.test": ["10.0.0.5"]}
+
+
+def call(name, args, call_id="c1"):
+    arguments = args if isinstance(args, str) else json.dumps(args)
+    return {"tool_calls": [{"id": call_id, "type": "function",
+                            "function": {"name": name, "arguments": arguments}}]}
+
+
+class FakeWorld:
+    """A scripted model at llm.test plus a few web pages."""
+
+    def __init__(self, replies, pages=None):
+        self.replies = list(replies)
+        self.pages = pages or {}
+        self.llm_requests = []
+        self.page_requests = []
+
+    def handler(self, request):
+        if request.url.host == "llm.test":
+            self.llm_requests.append(json.loads(request.content))
+            reply = self.replies.pop(0)
+            if isinstance(reply, int):
+                return httpx.Response(reply, text="boom")
+            return httpx.Response(200, json={"choices": [{"message": reply}]})
+        self.page_requests.append(str(request.url))
+        status, headers, body = self.pages[str(request.url)]
+        return httpx.Response(status, headers=headers, text=body)
+
+    async def run(self, request="как Солярис", cfg=CFG, search=lambda q: [SOLARIS]):
+        async def resolve(host):
+            return ADDRESSES.get(host) or await real_resolve(host)
+
+        with mock.patch.object(llm_search, "_resolve", resolve):
+            async with httpx.AsyncClient(transport=httpx.MockTransport(self.handler)) as client:
+                return await llm_search.run(request, cfg, client, search)
+
+    def tool_outputs(self):
+        return [m["content"] for m in self.llm_requests[-1]["messages"] if m["role"] == "tool"]
+
+
+real_resolve = llm_search._resolve
+
+
+class Loop(unittest.IsolatedAsyncioTestCase):
+    async def test_only_records_the_model_was_shown_are_returned(self):
+        world = FakeWorld([
+            call("search_catalog", {"queries": ["солярис"]}),
+            call("finish", {"answer": "Вот", "record_ids": [1, 99, 1], "external": [
+                {"title": "free", "url": "https://books.test/free"}]}),
+        ])
+        result = await world.run()
+        self.assertEqual(result.answer, "Вот")
+        self.assertEqual(result.records, [SOLARIS])  # 99 never shown, 1 only once
+        self.assertEqual(result.external, [])  # never opened with fetch_page
+        self.assertIn("1 | Лем,Станислав | Солярис |  | sf | ru | fb2", world.tool_outputs()[0])
+
+    async def test_a_book_file_keeps_its_id_across_searches(self):
+        def search(query):  # a fresh dict per search, like the real one
+            return [dict(SOLARIS, inpx_path="a.inpx", container_relpath="c.zip",
+                         inner_book_name=f"{query}.fb2" if query == "other" else "1.fb2")]
+
+        world = FakeWorld([
+            call("search_catalog", {"queries": ["солярис", "лем", "other"]}),
+            call("finish", {"answer": "ok", "record_ids": [1, 2]}),
+        ])
+        result = await world.run(search=search)
+        self.assertEqual(len(result.records), 2)  # "солярис" and "лем" found one file
+        self.assertIn("\n2 | ", world.tool_outputs()[0])
+
+    async def test_external_link_needs_a_fetched_page(self):
+        html = "<html><head><title>t</title></head><body><script>x()</script><p>Free  book</p></body></html>"
+        world = FakeWorld(
+            [
+                call("fetch_page", {"url": "https://books.test/free"}),
+                call("finish", {"answer": "ok", "record_ids": [], "external": [
+                    {"title": "Free", "url": "https://books.test/free"},
+                    {"title": "Made up", "url": "https://books.test/other"}]}),
+            ],
+            pages={"https://books.test/free": (200, {"content-type": "text/html"}, html)},
+        )
+        result = await world.run()
+        self.assertEqual(result.external, [("Free", "https://books.test/free")])
+        self.assertEqual(world.tool_outputs(), ["https://books.test/free\n\nFree book"])
+
+    async def test_last_step_must_finish(self):
+        cfg = llm_search.Config(**{**CFG.__dict__, "max_steps": 2})
+        world = FakeWorld([
+            call("search_catalog", {"queries": ["лем"]}),
+            call("finish", {"answer": "done", "record_ids": [1]}),
+        ])
+        result = await world.run(cfg=cfg)
+        self.assertEqual([r["tool_choice"] for r in world.llm_requests],
+                         ["auto", {"type": "function", "function": {"name": "finish"}}])
+        self.assertEqual(result.records, [SOLARIS])
+
+    async def test_broken_tool_arguments_are_reported_to_the_model(self):
+        world = FakeWorld([
+            call("search_catalog", "not json"),
+            call("finish", {"answer": "sorry", "record_ids": []}),
+        ])
+        result = await world.run()
+        self.assertEqual(result.answer, "sorry")
+        self.assertTrue(world.tool_outputs()[0].startswith("error:"))
+
+    async def test_plain_text_reply_is_the_answer(self):
+        result = await FakeWorld([{"content": " Ничего не нашёл "}]).run()
+        self.assertEqual((result.answer, result.records), ("Ничего не нашёл", []))
+
+    async def test_endpoint_error(self):
+        with self.assertRaises(llm_search.LLMError):
+            await FakeWorld([500]).run()
+
+
+class Ranking(unittest.TestCase):
+    def test_the_book_itself_comes_before_namesakes_and_sequels(self):
+        def rec(author, title):
+            return {"author": author, "title": title}
+
+        records = [rec("Херберт,Брайан:", "Дюна: Дом Атрейдесов"),
+                   rec("Херберт,Фрэнк:", "Бог-Император Дюны"),
+                   rec("Херберт,Фрэнк:", "Дюна. Мессия Дюны"),
+                   rec("Херберт,Фрэнк:", "Дюна")]
+        ranked = llm_search.rank_for_query("херберт дюна -брайан", records)
+        self.assertEqual([r["title"] for r in ranked],
+                         ["Дюна", "Дюна. Мессия Дюны", "Дюна: Дом Атрейдесов", "Бог-Император Дюны"])
+
+
+class FetchPage(unittest.IsolatedAsyncioTestCase):
+    async def fetch(self, url, pages=None):
+        world = FakeWorld([], pages or {})
+
+        async def resolve(host):
+            return ADDRESSES.get(host) or await real_resolve(host)
+
+        with mock.patch.object(llm_search, "_resolve", resolve):
+            async with httpx.AsyncClient(transport=httpx.MockTransport(world.handler)) as client:
+                try:
+                    return await llm_search.fetch_page(client, url), world
+                except llm_search.PageRefused as e:
+                    return e, world
+
+    async def test_private_and_odd_urls_are_refused_without_a_request(self):
+        for url in ("http://127.0.0.1:8080/", "http://[::1]/", "http://10.1.2.3/",
+                    "http://169.254.169.254/latest/meta-data/", "http://localhost/",
+                    "http://evil.test/", "ftp://books.test/", "file:///etc/passwd"):
+            result, world = await self.fetch(url)
+            self.assertIsInstance(result, llm_search.PageRefused, url)
+            self.assertEqual(world.page_requests, [], url)
+
+    async def test_redirect_into_a_private_network_is_refused(self):
+        pages = {"https://books.test/r": (302, {"location": "http://evil.test/admin"}, "")}
+        result, world = await self.fetch("https://books.test/r", pages)
+        self.assertIsInstance(result, llm_search.PageRefused)
+        self.assertEqual(world.page_requests, ["https://books.test/r"])
+
+    async def test_binary_content_is_refused(self):
+        pages = {"https://books.test/b.pdf": (200, {"content-type": "application/pdf"}, "%PDF")}
+        result, _ = await self.fetch("https://books.test/b.pdf", pages)
+        self.assertIsInstance(result, llm_search.PageRefused)
+
+
+if __name__ == "__main__":
+    unittest.main()

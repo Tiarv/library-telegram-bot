@@ -42,11 +42,12 @@ _STREAM_COPY_CHUNK = 1024 * 1024
 # Field positions (0-based) assumed when an INPX has no structure.info.
 # DEL is field 9 in every known layout.
 DEFAULT_DEL_INDEX = 8
-# shortcut: keeps this bot's historical guess that FOLDER is field 13. In the
-# plain MyHomeLib default layout field 13 is LIBRATE, so a rated book in a
-# catalog without structure.info gets a wrong container; set this to None
-# if such catalogs are all you have without structure.info.
-DEFAULT_FOLDER_INDEX = 12
+# No FOLDER column without structure.info: in the plain MyHomeLib default
+# layout field 13 is LIBRATE (the old guess here made a rated book's rating
+# its container), and the container is named after the index file instead.
+DEFAULT_FOLDER_INDEX = None
+# LANG is field 12 in the plain MyHomeLib default layout.
+DEFAULT_LANG_INDEX = 11
 
 
 class ExtractTooLargeError(Exception):

@@ -21,7 +21,8 @@ import inpx_common
 
 logger = logging.getLogger(__name__)
 
-INDEX_VERSION = 1  # bump when the schema or what gets indexed changes
+# Bump when the schema or what gets indexed changes (2: no default FOLDER).
+INDEX_VERSION = 2
 # The trigram tokenizer cannot look up shorter strings.
 MIN_INDEXED_LEN = 3
 _TMP_PREFIX, _TMP_SUFFIX = ".search-", ".db.tmp"

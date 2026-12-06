@@ -294,6 +294,14 @@ class Search(unittest.TestCase):
         self.assertEqual([m["title"] for m in matches], ["Solaris"])
         self.assertEqual(matches[0]["container_relpath"], "fb2-000001-000200.zip")
 
+    def test_rating_is_not_taken_for_the_container(self):
+        # Default layout ...;LANG;LIBRATE: field 13 is the rating, not a folder.
+        rated = "\x04".join(["Lem", "sf", "Solaris", "", "", "100", "1", "100", "0",
+                              "fb2", "2020-01-01", "ru", "4", ""]) + "\r\n"
+        self.write_inpx({"f.fb2-000001-000200.inp": rated})
+        matches, _, _ = bot.search_in_inpx_records("solaris")
+        self.assertEqual(matches[0]["container_relpath"], "f.fb2-000001-000200.zip")
+
     def test_folder_column_from_structure_info_wins(self):
         self.write_inpx(
             {
@@ -939,6 +947,117 @@ class NotFoundForgetsOldResults(unittest.IsolatedAsyncioTestCase):
             ), mock.patch.object(bot, "search_in_inpx_records", return_value=([], False, [])):
                 await bot.check_inpx(fake_update("nothing"), SimpleNamespace(args=None))
         self.assertNotIn((1, 1), bot.MATCH_CACHE)
+
+
+LLM = bot.llm_search.Config(base_url="https://llm.test/v1", api_key="k", model="m")
+
+
+def fake_callback(data):
+    update = fake_update("")
+    update.callback_query = SimpleNamespace(
+        data=data,
+        from_user=SimpleNamespace(id=1),
+        message=update.effective_message,
+        answer=mock.AsyncMock(),
+        edit_message_reply_markup=mock.AsyncMock(),
+    )
+    return update
+
+
+class Ask(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        for patcher in (
+            mock.patch.object(bot, "LLM_CONFIG", LLM),
+            mock.patch.object(bot, "ALLOWED_USER_IDS", {1}),
+            mock.patch.dict(bot.PENDING_ASK, clear=True),
+            mock.patch.dict(bot.MATCH_CACHE, clear=True),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_llm_section_is_optional_but_validated(self):
+        import configparser
+
+        def parse(text):
+            cfg = configparser.ConfigParser(interpolation=None)
+            cfg.read_string(text)
+            return bot.load_llm_config(cfg)
+
+        self.assertIsNone(parse("[bot]\n"))
+        self.assertIsNone(parse("[llm]\nmodel = m\n"))  # no key: /ask off
+        self.assertEqual(parse("[llm]\napi_key = k\nmodel = m\n").base_url, "https://api.openai.com/v1")
+        for bad in ("api_key = k\n", "api_key = k\nmodel = m\nmax_steps = 0\n",
+                    "api_key = k\nmodel = m\nbase_url = file:///x\n"):
+            with self.assertRaises(RuntimeError, msg=bad):
+                parse("[llm]\n" + bad)
+
+    def test_model_sees_each_editions_language(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            declared = os.path.join(tmp, "declared.inpx")
+            with zipfile.ZipFile(declared, "w") as zf:
+                zf.writestr("structure.info", "AUTHOR;GENRE;TITLE;SERIES;SERNO;FILE;SIZE;LIBID;DEL;EXT;DATE;INSNO;FOLDER;LANG;")
+                zf.writestr("a.inp", record("Solaris", folder="arch.zip").replace("ru\r\n", "pl\r\n"))
+            default = os.path.join(tmp, "default.inpx")
+            with zipfile.ZipFile(default, "w") as zf:
+                zf.writestr("b.inp", record("Солярис"))  # LANG is field 12 by default
+            with mock.patch.object(bot, "INPX_FILES", [declared, default]), \
+                    mock.patch.object(bot, "SEARCH_INDEX_PATH", os.path.join(tmp, "none.db")):
+                found = {r["title"]: r["lang"] for r in bot._ask_search("lem")}
+        self.assertEqual(found, {"Solaris": "pl", "Солярис": "ru"})
+
+    async def test_not_configured(self):
+        update = fake_update("/ask x")
+        with mock.patch.object(bot, "LLM_CONFIG", None):
+            await bot.ask_cmd(update, SimpleNamespace(args=["x"]))
+        self.assertIn("не настроен", update.effective_message.reply_text.await_args[0][0])
+
+    async def test_answer_external_links_and_picked_records_are_sent(self):
+        update = fake_update("/ask как Солярис")
+        status = SimpleNamespace(edit_text=mock.AsyncMock(), delete=mock.AsyncMock())
+        update.effective_message.reply_text.return_value = status
+        result = bot.llm_search.Result("Вот", [{"title": "Солярис"}], [("Free", "https://f.test/")])
+        with mock.patch.object(bot.llm_search, "run", return_value=result) as run, \
+                mock.patch.object(bot, "send_long_text") as send_text, \
+                mock.patch.object(bot, "send_matches_list") as send_list:
+            await bot.ask_cmd(update, SimpleNamespace(args=["как", "Солярис"]))
+        self.assertEqual(run.await_args[0][0], "как Солярис")
+        self.assertEqual(send_text.await_args[0][1],
+                         "Вот\n\nВнешние источники (не проверены):\n• Free — https://f.test/")
+        self.assertEqual(send_list.await_args[0][1], [{"title": "Солярис"}])
+        self.assertEqual(bot.MATCH_CACHE[(1, 1)][0], [{"title": "Солярис"}])  # /get n works
+        status.delete.assert_awaited()
+        self.assertEqual(bot.ASK_BUSY, set())
+
+    async def test_one_request_at_a_time_per_user(self):
+        update = fake_update("/ask x")
+        with mock.patch.object(bot, "ASK_BUSY", {(1, 1)}), \
+                mock.patch.object(bot.llm_search, "run", side_effect=AssertionError):
+            await bot.ask_cmd(update, SimpleNamespace(args=["x"]))
+        self.assertIn("ещё выполняется", update.effective_message.reply_text.await_args[0][0])
+
+    async def test_empty_find_offers_the_button_and_the_button_asks(self):
+        update = fake_update("солярис море")
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(bot, "INPX_FILES", [_tiny_inpx(os.path.join(tmp, "lib.inpx"))]), \
+                    mock.patch.object(bot, "search_in_inpx_records", return_value=([], False, [])):
+                await bot.check_inpx(update, SimpleNamespace(args=None))
+        reply = update.effective_message.reply_text.await_args
+        self.assertEqual(reply[0][0], "не найдено")
+        data = reply[1]["reply_markup"].inline_keyboard[0][0].callback_data
+
+        with mock.patch.object(bot, "run_ask") as run_ask:
+            await bot.ask_llm_callback(fake_callback(data), None)
+            self.assertEqual(run_ask.await_args[0][1:], ((1, 1), "солярис море"))
+            await bot.ask_llm_callback(fake_callback(data), None)  # used up
+        self.assertEqual(run_ask.await_count, 1)
+
+    async def test_button_of_an_older_search_is_refused(self):
+        bot.PENDING_ASK[(1, 1)] = ("aaaaaaaa", "new query")
+        update = fake_callback("ask_llm:bbbbbbbb")
+        with mock.patch.object(bot, "run_ask", side_effect=AssertionError):
+            await bot.ask_llm_callback(update, None)
+        self.assertIn("устарел", update.effective_message.reply_text.await_args[0][0])
+
 
 if __name__ == "__main__":
     unittest.main()

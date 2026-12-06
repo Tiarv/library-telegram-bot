@@ -14,6 +14,10 @@ Another telegram bot that provides interface to INPX-based libraries
 * Retrieve objects' metadata from INPX catalogs
 * Retrieve objects from INPX-based library into a telegram chat
 * Convert objects' formats pre retrieval ("ebook-convert" from Calibre needed)
+* `/ask`: a free-form request ("something like Roadside Picnic, but about the sea")
+  answered by an LLM that runs its own catalog searches and may read public web pages;
+  needs an OpenAI-compatible endpoint in the `[llm]` section of `bot.conf`. The request
+  and the catalog records the model looks at are sent to that endpoint
 * `dupe-checker.py`: CLI diagnostic that reports exact duplicate records across the configured catalogs
 
 

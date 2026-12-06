@@ -17,3 +17,17 @@ max_match_collect = 9999
 max_match_display = 9999
 check_confirm_threshold = 20
 search_results_message_delay_seconds = 2.0
+
+# Optional: /ask, a free-form request answered by an LLM that searches the
+# catalog itself. Any OpenAI-compatible chat-completions endpoint with tool
+# calling works (OpenAI, OpenRouter, ...). Without api_key /ask is off.
+# Requests and the catalog records the model looks at are sent to it.
+#[llm]
+#base_url = https://api.openai.com/v1
+#api_key = sk-...
+#model = gpt-5.6-luna
+#max_steps = 8
+#timeout_seconds = 180
+# Only if the model needs it: OpenAI's gpt-5.6 models take tools in chat
+# completions only with reasoning_effort = none (gpt-6 ones not at all).
+#reasoning_effort = none
