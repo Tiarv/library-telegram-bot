@@ -390,7 +390,7 @@ def search_in_inpx_records(pattern: str, max_collect: int = 100):
     positions come from structure.info, with defaults when it is missing
     (see inpx_common.find_field_index).
 
-    The search index built nightly by generate_catalog.py answers in
+    The search index built hourly by generate_catalog.py answers in
     milliseconds (see search_index.py). Without a current index (not
     built yet, or a catalog changed since), or when every word is
     shorter than the index can look up, the catalogs are scanned whole
@@ -1398,17 +1398,7 @@ async def pickfmt(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     orig_ext_raw = (match.get("ext") or "").strip()
     orig_format = orig_ext_raw.lstrip(".").lower()
 
-    # Decide whether to convert or send as-is:
-    # - no target_format given -> send original
-    # - target_format == original -> send original
-    # - else -> convert
-    send_original = False
-    if not target_format:
-        send_original = True
-    elif orig_format and target_format == orig_format:
-        send_original = True
-
-    if send_original:
+    if not target_format or target_format == orig_format:
         # Do not unpack and upload what Telegram will reject anyway: the
         # size check runs inside the extraction, before anything is written.
         try:
@@ -1762,7 +1752,7 @@ async def export_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         return
 
     with contextlib.ExitStack() as stack:
-        # Open every part before sending the first: the daily job may
+        # Open every part before sending the first: the catalog job may
         # delete this generation while we send, and an open file stays
         # readable.
         try:

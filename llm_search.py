@@ -513,7 +513,7 @@ async def run(
             final_url, text = await fetch_page(client, url)
         except PageRefused as e:
             return f"error: {e}"
-        except httpx.HTTPError as e:
+        except Exception as e:  # e.g. a bad port or host name: tell the model, go on
             return f"error: could not load the page ({type(e).__name__})"
         fetched.update((url, final_url))
         return f"{final_url}\n\n{text}"

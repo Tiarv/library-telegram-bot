@@ -15,7 +15,7 @@ as "withdrawn" otherwise: taken off the library's site, file still here.
 The same file in several catalogs (same author, title, format and size:
 Flibusta was forked from Lib.rus.ec, and a library can come as several
 INPX files) is indexed once, from the first catalog whose copy is on disk. The index remembers every container's size and mtime, so
-the nightly job rebuilds it when an archive appears, changes or vanishes,
+the hourly job rebuilds it when an archive appears, changes or vanishes,
 not only when a catalog does.
 """
 from __future__ import annotations
@@ -71,7 +71,7 @@ def is_current(path: str, sigs: list[dict]) -> bool:
     """
     True if the index at `path` was built from exactly these catalogs and
     every container is still as it was then (the bot's search checks only
-    the catalogs: a changed archive is the nightly job's business).
+    the catalogs: a changed archive is the hourly job's business).
     """
     if not os.path.isfile(path):
         return False

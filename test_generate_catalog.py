@@ -138,6 +138,19 @@ class Generator(unittest.TestCase):
         for name in self.meta()["parts"]:
             self.assertTrue(os.path.isfile(os.path.join(self.cache, name)))
 
+    def test_second_run_leaves_the_cache_to_the_first(self):
+        self.write_inpx("a.inp", record("Solaris"))
+        os.makedirs(self.cache)
+        held = os.open(self.cache, os.O_RDONLY)
+        self.addCleanup(os.close, held)
+        gc.fcntl.flock(held, gc.fcntl.LOCK_EX)  # a run in progress
+        with self.assertRaises(SystemExit):
+            gc.main()
+        self.assertEqual(os.listdir(self.cache), [])
+        gc.fcntl.flock(held, gc.fcntl.LOCK_UN)
+        gc.main()
+        self.assertEqual(len(os.listdir(self.cache)), 2)  # one part + metadata
+
     def test_stray_meta_temp_from_a_killed_run_is_removed(self):
         # A run hard-killed between mkstemp and os.replace leaves a
         # .catalog_meta.*.tmp that nothing else would ever remove.

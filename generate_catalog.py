@@ -14,6 +14,7 @@ leaves the bot without a catalog.
 from __future__ import annotations
 
 import csv
+import fcntl
 import functools
 import json
 import logging
@@ -91,7 +92,7 @@ def catalog_cache_is_valid(
         return False
 
     # A hand-damaged meta file must count as "cache invalid" (the run
-    # below then regenerates and overwrites it), not crash the daily
+    # below then regenerates and overwrites it), not crash the hourly
     # job forever.
     prev_map = {
         e["path"]: (e["size"], e["mtime"])
@@ -100,12 +101,8 @@ def catalog_cache_is_valid(
     }
     curr_map = {e["path"]: (e["size"], e["mtime"]) for e in current_sigs if "path" in e}
 
-    if prev_map.keys() != curr_map.keys():
+    if prev_map != curr_map:
         return False
-
-    for path, sig in curr_map.items():
-        if prev_map.get(path) != sig:
-            return False
 
     parts = meta.get("parts")
     if not isinstance(parts, list) or not parts:
@@ -156,7 +153,7 @@ def inpx_columns(inpx_path: str) -> List[str]:
     # shortcut: decompresses the whole INPX a second time (the write pass
     # reads it again); merging the passes would need positional rows (which
     # break by-name column mapping across libraries) or the whole catalog
-    # buffered on disk. Runs only when a catalog changed, at 03:15.
+    # buffered on disk. Runs only when a catalog changed.
     max_fields = 0
     for _, _, line in inpx_common.iter_inpx_lines(inpx_path):
         parts = inpx_common.split_record(line)
@@ -379,6 +376,22 @@ def main() -> None:
         logger.error("%s", e)
         sys.exit(1)
 
+    # One run at a time: each run deletes the temp files and parts it does
+    # not own. The lock is on the cache directory, so no file is added to it.
+    os.makedirs(CACHE_DIR, mode=0o770, exist_ok=True)
+    lock = os.open(CACHE_DIR, os.O_RDONLY)
+    try:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            logger.error("Another catalog run is in progress; leaving the cache to it.")
+            sys.exit(1)
+        regenerate(inpx_files)
+    finally:
+        os.close(lock)
+
+
+def regenerate(inpx_files: List[str]) -> None:
     # Refuse to build a partial catalog: if a configured INPX is (even
     # temporarily) unavailable, keep the previous catalog instead of
     # silently dropping a whole library from the export.

@@ -36,7 +36,7 @@ finds nothing and `/ask` is configured, a button offers to ask the LLM instead.
 
 ## Search index
 
-`generate_catalog.py` (daily via `generate-catalog.timer`) rebuilds the index only when
+`generate_catalog.py` (hourly via `generate-catalog.timer`) rebuilds the index only when
 a catalog or one of its archives changed. For ~2 M catalog records it takes about
 4 minutes and 1.1 GB of disk. Until it is built, or after a catalog changed, searches
 scan the catalogs instead: same results without the rules below, but seconds per search.

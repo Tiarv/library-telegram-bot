@@ -129,6 +129,17 @@ class Loop(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.answer, "sorry")
         self.assertTrue(world.tool_outputs()[0].startswith("error:"))
 
+    async def test_unloadable_url_is_reported_to_the_model(self):
+        # A host label over 63 characters: the name lookup raises UnicodeError,
+        # which is not an httpx.HTTPError.
+        world = FakeWorld([
+            call("fetch_page", {"url": "https://" + "a" * 70 + ".test/"}),
+            call("finish", {"answer": "sorry", "record_ids": []}),
+        ])
+        result = await world.run()
+        self.assertEqual(result.answer, "sorry")
+        self.assertTrue(world.tool_outputs()[0].startswith("error: could not load"))
+
     async def test_plain_text_reply_is_the_answer(self):
         result = await FakeWorld([{"content": " Ничего не нашёл "}]).run()
         self.assertEqual((result.answer, result.records), ("Ничего не нашёл", []))

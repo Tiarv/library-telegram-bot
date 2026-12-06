@@ -1,8 +1,9 @@
 [Unit]
-Description=Daily INPX catalog generation (timer)
+Description=Hourly INPX catalog check and rebuild (timer)
 
 [Timer]
-OnCalendar=*-*-* 03:15:00
+# A run with nothing changed only compares file sizes and times.
+OnCalendar=hourly
 Persistent=true
 Unit=generate-catalog.service
 
