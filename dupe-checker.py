@@ -2,9 +2,10 @@
 """
 Report exact duplicate records across the configured INPX catalogs.
 
-Reads the INPX file list from bot.conf exactly like the bot does, decodes
-records the same way, and keys duplicates by a digest of the full field
-list (same detection as comparing tuples, far less memory).
+Reads the INPX file list from bot.conf exactly like the bot does, skips
+deleted records and decodes them the same way, and keys duplicates by a
+digest of the full field list (same detection as comparing tuples, far
+less memory).
 """
 from __future__ import annotations
 
@@ -25,7 +26,7 @@ def check_duplicates() -> int:
         print(f"Configuration error: {e}")
         return 1
 
-    seen: dict[str, tuple[str, str, int]] = {}
+    seen: dict[bytes, tuple[str, str, int]] = {}
     dup_count = 0
 
     for inpx_path in inpx_files:
@@ -37,17 +38,27 @@ def check_duplicates() -> int:
         folder_index = inpx_common.find_field_index(
             inpx_path, "FOLDER", inpx_common.DEFAULT_FOLDER_INDEX
         )
+        del_index = inpx_common.find_field_index(
+            inpx_path, "DEL", inpx_common.DEFAULT_DEL_INDEX
+        )
         for inner_name, lineno, line in inpx_common.iter_inpx_lines(inpx_path):
+            # Deleted records are invisible to the bot's search and to
+            # the catalog export; reporting their duplicates would be
+            # noise about records nobody can see.
+            if inpx_common.is_deleted_record(line, del_index):
+                continue
             parsed = inpx_common.parse_inpx_record(line, folder_index, inner_name)
             if not parsed:
                 continue
 
             # Digest of the full field list: identical duplicate
-            # detection to a tuple key, with ~10x less memory.
+            # detection to a tuple key, with ~10x less memory. The raw
+            # 20 digest bytes (not their 40-char hex form) shave another
+            # ~15% off the dict on multi-million-record catalogs.
             digest = hashlib.sha1(
                 "\x04".join(parsed["fields"]).encode("utf-8", errors="replace"),
                 usedforsecurity=False,
-            ).hexdigest()
+            ).digest()
             where = (inpx_path, inner_name, lineno)
 
             if digest in seen:

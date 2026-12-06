@@ -506,6 +506,16 @@ def extract_book_for_match(match: dict, max_bytes: int | None = None):
         return tmp_path, inner_book_name
 
 
+def _missing_catalogs() -> list[str]:
+    """
+    Basenames of the configured catalogs that are missing or unreadable:
+    zipfile.is_zipfile is a cheap check that is False for both. It still
+    opens every catalog, so callers keep it off the event loop (see
+    check_inpx).
+    """
+    return [os.path.basename(p) for p in INPX_FILES if not zipfile.is_zipfile(p)]
+
+
 def _parse_index(raw: str) -> int | None:
     """
     Strictly parse a 1-based result index. Rejects everything int()
@@ -898,11 +908,11 @@ async def check_inpx(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         return
 
     # A missing catalog (disk not mounted) or an unreadable one (e.g.
-    # being replaced on disk right now) is not "не найдено":
-    # zipfile.is_zipfile is a cheap check that is False for both.
-    missing = [
-        os.path.basename(p) for p in INPX_FILES if not zipfile.is_zipfile(p)
-    ]
+    # being replaced on disk right now) is not "не найдено" — the check
+    # below is False for both. It opens every catalog, so it runs in a
+    # worker thread like every other catalog read; a stalled network
+    # mount must not freeze the whole bot.
+    missing = await asyncio.to_thread(_missing_catalogs)
     if len(missing) == len(INPX_FILES):
         await message.reply_text("Каталог недоступен. Попробуйте позже.")
         return
@@ -1405,11 +1415,12 @@ async def export_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 
     # Prefer the exact part list from the last successful generation.
     parts = meta.get("parts")
-    part_names = [
+    listed = [
         name
         for name in (parts if isinstance(parts, list) else [])
-        if isinstance(name, str) and name in all_files
-    ] or all_files
+        if isinstance(name, str)
+    ]
+    part_names = [name for name in listed if name in all_files] or all_files
 
     if not part_names:
         await message.reply_text(
@@ -1435,6 +1446,14 @@ async def export_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 
         total_parts = len(part_names)
         header_msg = f"Отправляю каталог в {total_parts} частях."
+        if listed and len(part_names) < len(listed):
+            # Parts of the current generation went missing (e.g. a
+            # manual cache cleanup): say so instead of shipping a
+            # silently incomplete catalog.
+            header_msg += (
+                f"\n⚠️ Каталог неполный: доступны только {len(part_names)} "
+                f"из {len(listed)} частей последней сборки."
+            )
         if meta.get("generated_at"):
             header_msg += f"\nGenerated at: {meta['generated_at']}"
         await message.reply_text(header_msg)

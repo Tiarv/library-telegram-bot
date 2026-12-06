@@ -1,5 +1,6 @@
 """Run with: python3 -m unittest (needs python-telegram-bot installed)"""
 import functools
+import json
 import os
 import subprocess
 import tempfile
@@ -148,6 +149,32 @@ class Dump(unittest.IsolatedAsyncioTestCase):
             ):
                 await bot.export_cmd(update, None)
         self.assertEqual(sent, names)
+
+    async def test_missing_part_of_the_current_generation_is_announced(self):
+        with tempfile.TemporaryDirectory() as cache:
+            names = ["catalog-part01-new.csv.zip", "catalog-part02-new.csv.zip"]
+            with open(os.path.join(cache, names[0]), "w") as f:
+                f.write(names[0])  # part 2 was lost, e.g. to a cache cleanup
+            with open(os.path.join(cache, "catalog_meta.json"), "w") as f:
+                json.dump({"parts": names}, f)
+
+            update = fake_update("/dump")
+            update.effective_message.reply_document = mock.AsyncMock()
+            with mock.patch.multiple(
+                bot,
+                CACHE_DIR=cache,
+                CATALOG_META_PATH=os.path.join(cache, "catalog_meta.json"),
+            ):
+                await bot.export_cmd(update, None)
+
+        header = update.effective_message.reply_text.await_args_list[0].args[0]
+        self.assertIn("неполный", header)
+        self.assertIn("1 из 2", header)
+        update.effective_message.reply_document.assert_awaited_once()
+        self.assertEqual(
+            update.effective_message.reply_document.await_args.kwargs["filename"],
+            names[0],
+        )
 
 
 class DumpRetry(unittest.IsolatedAsyncioTestCase):
