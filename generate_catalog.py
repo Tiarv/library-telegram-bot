@@ -50,21 +50,11 @@ CATALOG_VERSION = 3  # bump if CSV schema changes
 # --- INPX signatures / metadata ---
 
 def get_inpx_signatures(inpx_files: List[str]) -> List[Dict[str, Any]]:
-    sigs: List[Dict[str, Any]] = []
-    for path in inpx_files:
-        try:
-            st = os.stat(path)
-        except OSError as e:
-            logger.warning("Failed to stat INPX file %s: %s", path, e)
-            continue
-        sigs.append(
-            {
-                "path": path,
-                "size": st.st_size,
-                "mtime": st.st_mtime,
-            }
-        )
-    return sigs
+    # os.stat raises for a vanished file: that must fail the run anyway.
+    return [
+        {"path": path, "size": st.st_size, "mtime": st.st_mtime}
+        for path, st in ((p, os.stat(p)) for p in inpx_files)
+    ]
 
 
 def save_catalog_meta(meta: Dict[str, Any]) -> None:
@@ -388,9 +378,6 @@ def main() -> None:
         sys.exit(1)
 
     sigs = get_inpx_signatures(inpx_files)
-    if not sigs:
-        logger.error("No valid INPX files found. Nothing to do.")
-        sys.exit(1)
 
     meta = inpx_common.load_catalog_meta(CATALOG_META_PATH)
     if catalog_cache_is_valid(meta, sigs):

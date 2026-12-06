@@ -974,6 +974,10 @@ async def check_inpx(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         )
 
     if not matches:
+        # Typed /get n must not reach back into an older search.
+        key = _cache_key_from_update(update)
+        if key is not None:
+            MATCH_CACHE.pop(key, None)
         await message.reply_text("не найдено")
         return
 
@@ -1187,7 +1191,13 @@ async def pickfmt(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
         return
 
-    # Otherwise: convert to requested format
+    # Otherwise: convert to requested format. A request waiting for the lock
+    # would hold one of the few update slots and stall every other user.
+    if CONVERT_LOCK.locked():
+        await message.reply_text(
+            "Сейчас идёт другая конвертация, повторите через минуту."
+        )
+        return
     async with CONVERT_LOCK:
         tmp_out_path, send_name = await asyncio.to_thread(
             extract_and_convert_to_format,
@@ -1367,7 +1377,11 @@ async def compare_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     # the event loop with it.
     async def _names(path: str):
         return (
-            await asyncio.to_thread(_read_inpx_field_names, path) if path else None
+            # Raw names: an empty position must fall through to the other
+            # library's name below, not become a "Field N" placeholder.
+            await asyncio.to_thread(inpx_common.read_inpx_field_names, path)
+            if path
+            else None
         )
 
     names1, names2 = await asyncio.gather(_names(inpx1), _names(inpx2))
@@ -1581,19 +1595,7 @@ async def post_init(application: Application) -> None:
     BOT_USERNAME = me.username
 
 
-def main() -> None:
-    load_config()
-
-    application = (
-        ApplicationBuilder()
-        .token(BOT_TOKEN)
-        # One slow search/conversion/upload must not block other users, but
-        # a flood of messages must not spawn unbounded catalog scans either.
-        .concurrent_updates(4)
-        .post_init(post_init)
-        .build()
-    )
-
+def add_handlers(application: Application) -> None:
     # Only allow whitelisted users AND only in private chats
     private_filter = filters.ChatType.PRIVATE
     allowed_users_filter = filters.User(user_id=ALLOWED_USER_IDS) & private_filter
@@ -1658,6 +1660,20 @@ def main() -> None:
 
     application.add_error_handler(error_handler)
 
+
+def main() -> None:
+    load_config()
+
+    application = (
+        ApplicationBuilder()
+        .token(BOT_TOKEN)
+        # One slow search/conversion/upload must not block other users, but
+        # a flood of messages must not spawn unbounded catalog scans either.
+        .concurrent_updates(4)
+        .post_init(post_init)
+        .build()
+    )
+    add_handlers(application)
     application.run_polling(drop_pending_updates=True)
 
 

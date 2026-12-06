@@ -748,5 +748,81 @@ class Dedupe(unittest.TestCase):
         self.assertEqual([r["title"] for r in kept], ["T", "U"])
 
 
+
+class Wiring(unittest.TestCase):
+    def update(self, user_id, text="/find lem"):
+        app = bot.ApplicationBuilder().token("123:abc").build()
+        entities = [{"type": "bot_command", "offset": 0, "length": len(text.split()[0])}]
+        data = {
+            "update_id": 1,
+            "message": {
+                "message_id": 1,
+                "date": 0,
+                "chat": {"id": user_id, "type": "private"},
+                "from": {"id": user_id, "is_bot": False, "first_name": "x"},
+                "text": text,
+                "entities": entities if text.startswith("/") else [],
+            },
+        }
+        return app, bot.Update.de_json(data, app.bot)
+
+    def passing_handlers(self, user_id, text):
+        app, update = self.update(user_id, text)
+        with mock.patch.object(bot, "ALLOWED_USER_IDS", {1}):
+            bot.add_handlers(app)
+        # Group 0 is every handler that answers; group -1 only logs.
+        return [
+            h for h in app.handlers[0]
+            if getattr(h, "filters", None) is not None and h.filters.check_update(update)
+        ]
+
+    def test_strangers_pass_no_handler(self):
+        for text in ("/find lem", "/get 1", "/info 1", "/dump", "/whatever", "lem"):
+            self.assertEqual(self.passing_handlers(2, text), [], text)
+            self.assertNotEqual(self.passing_handlers(1, text), [], text)
+
+    def test_allowed_user_ids_parsing(self):
+        import configparser
+
+        def load(ids):
+            cfg = configparser.ConfigParser()
+            cfg.read_dict({"bot": {"token": "t", "allowed_user_ids": ids, "inpx_files": "/x.inpx"}})
+            with mock.patch.object(bot.inpx_common, "read_bot_section", return_value=cfg["bot"]):
+                bot.load_config()
+            return bot.ALLOWED_USER_IDS
+
+        self.addCleanup(setattr, bot, "ALLOWED_USER_IDS", bot.ALLOWED_USER_IDS)
+        self.assertEqual(load("111, 222"), {111, 222})
+        with self.assertRaises(RuntimeError):
+            load("111 222")
+
+
+class BusyConversion(unittest.IsolatedAsyncioTestCase):
+    async def test_second_conversion_is_refused_not_queued(self):
+        bot.MATCH_CACHE[(1, 1)] = ([{"ext": "fb2"}], False, "aaaaaaaa")
+        self.addCleanup(bot.MATCH_CACHE.clear)
+        update = fake_update("/get 1 epub")
+        await bot.CONVERT_LOCK.acquire()
+        try:
+            with mock.patch.object(
+                bot, "extract_and_convert_to_format", side_effect=AssertionError
+            ):
+                await bot.pickfmt(update, SimpleNamespace(args=["1", "epub"]))
+        finally:
+            bot.CONVERT_LOCK.release()
+        self.assertIn("другая конвертация", update.effective_message.reply_text.await_args[0][0])
+
+
+class NotFoundForgetsOldResults(unittest.IsolatedAsyncioTestCase):
+    async def test_get_after_empty_search_does_not_reach_older_search(self):
+        bot.MATCH_CACHE[(1, 1)] = ([{"title": "old"}], False, "aaaaaaaa")
+        self.addCleanup(bot.MATCH_CACHE.clear)
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(
+                bot, "INPX_FILES", [_tiny_inpx(os.path.join(tmp, "lib.inpx"))]
+            ), mock.patch.object(bot, "search_in_inpx_records", return_value=([], False, [])):
+                await bot.check_inpx(fake_update("nothing"), SimpleNamespace(args=None))
+        self.assertNotIn((1, 1), bot.MATCH_CACHE)
+
 if __name__ == "__main__":
     unittest.main()
