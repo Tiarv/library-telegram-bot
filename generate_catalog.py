@@ -42,8 +42,8 @@ logger = logging.getLogger("catalog_generator")
 
 # --- Paths ---
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-CACHE_DIR = os.path.join(BASE_DIR, "cache")
-CATALOG_META_PATH = os.path.join(CACHE_DIR, "catalog_meta.json")
+CACHE_DIR = inpx_common.CACHE_DIR
+CATALOG_META_PATH = inpx_common.CATALOG_META_PATH
 CATALOG_VERSION = 3  # bump if CSV schema changes
 
 
@@ -139,7 +139,7 @@ def cleanup_old_parts(current_parts: List[str]) -> None:
         return
     keep = set(current_parts)
     for name in existing:
-        is_part = name.startswith("catalog-part") and name.endswith(".csv.zip")
+        is_part = inpx_common.is_catalog_part_name(name)
         is_tmp = name.startswith(".catalog-part") and name.endswith(".zip.tmp")
         if (is_part and name not in keep) or is_tmp:
             try:
@@ -256,7 +256,7 @@ def generate_catalog_parts(
         csv_file.close()
         csv_file = None
 
-        part_zip_name = f"catalog-part{part_index:02d}-{generation_stamp}.csv.zip"
+        part_zip_name = inpx_common.catalog_part_name(part_index, generation_stamp)
         part_zip_path = os.path.join(CACHE_DIR, part_zip_name)
 
         fd, tmp_zip_path = tempfile.mkstemp(

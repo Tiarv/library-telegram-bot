@@ -49,8 +49,8 @@ MATCH_CACHE: dict[tuple[int, int], tuple[list[dict], bool, str]] = {}
 # ebook-convert is CPU- and memory-hungry: never run two at once.
 CONVERT_LOCK = asyncio.Lock()
 
-CACHE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cache")
-CATALOG_META_PATH = os.path.join(CACHE_DIR, "catalog_meta.json")
+CACHE_DIR = inpx_common.CACHE_DIR
+CATALOG_META_PATH = inpx_common.CATALOG_META_PATH
 
 MAX_MATCH_COLLECT = 9999
 MAX_MATCH_DISPLAY = 9999
@@ -1383,7 +1383,7 @@ async def export_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     all_files = sorted(
         name
         for name in os.listdir(CACHE_DIR)
-        if name.startswith("catalog-part") and name.endswith(".csv.zip")
+        if inpx_common.is_catalog_part_name(name)
     )
 
     # Prefer the exact part list from the last successful generation.

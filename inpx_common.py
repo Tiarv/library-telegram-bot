@@ -443,7 +443,19 @@ def load_inpx_files_from_bot_conf(config_path) -> list[str]:
     return load_inpx_files(read_bot_section(config_path))
 
 
-# --- catalog metadata (written by generate_catalog.py, read by /dump) ---
+# --- catalog cache (written by generate_catalog.py, read by /dump) ---
+
+CACHE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cache")
+CATALOG_META_PATH = os.path.join(CACHE_DIR, "catalog_meta.json")
+
+
+def catalog_part_name(part_index: int, generation_stamp: str) -> str:
+    return f"catalog-part{part_index:02d}-{generation_stamp}.csv.zip"
+
+
+def is_catalog_part_name(name: str) -> bool:
+    return name.startswith("catalog-part") and name.endswith(".csv.zip")
+
 
 def load_catalog_meta(path: str) -> dict | None:
     """

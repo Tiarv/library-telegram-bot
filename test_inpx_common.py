@@ -108,6 +108,12 @@ class Text(unittest.TestCase):
         self.assertEqual(ic.sanitize_csv_cell("=1+1"), "'=1+1")
         self.assertEqual(ic.sanitize_csv_cell("Solaris"), "Solaris")
 
+    def test_generated_part_names_are_recognised(self):
+        name = ic.catalog_part_name(1, "20260101T000000Z")
+        self.assertEqual(name, "catalog-part01-20260101T000000Z.csv.zip")
+        self.assertTrue(ic.is_catalog_part_name(name))
+        self.assertFalse(ic.is_catalog_part_name("catalog_meta.json"))
+
 
 class BotConf(unittest.TestCase):
     def test_inpx_files_list(self):
