@@ -402,6 +402,17 @@ class IndexedSearch(Search):
             bot.inpx_common.get_inpx_signatures(bot.INPX_FILES),
         )
 
+    def test_catalog_without_structure_info(self):
+        # The index also has books taken off the site (deleted, no undeleted
+        # twin), marked; replaced versions (a twin exists) stay out.
+        self.write_inpx({"fb2-000001-000200.inp": record("Solaris") + record("Solaris", deleted="1")
+                         + record("Solaris gone", deleted="1")})
+        matches, _, _ = bot.search_in_inpx_records("solaris")
+        self.assertEqual([(m["title"], m["withdrawn"]) for m in matches],
+                         [("Solaris", False), ("Solaris gone", True)])
+        self.assertEqual(matches[0]["container_relpath"], "fb2-000001-000200.zip")
+        self.assertEqual(matches[0]["lang"], "ru")
+
     def test_catalog_that_breaks_mid_scan_is_reported(self):
         # The index never opens the catalog, so a broken read cannot cut it short.
         self.write_inpx({"a.inp": record("Solaris One"), "b.inp": record("Solaris Two")})
@@ -442,6 +453,47 @@ class OnlyBooksOnDiskAreIndexed(unittest.TestCase):
         self.assertEqual(sorted(m["title"] for m in found), ["In a folder", "Present"])
         self.assertTrue(any("gone.zip" in line and "missing" in line for line in logs.output))
         self.assertTrue(any("broken.zip" in line and "not a readable zip" in line for line in logs.output))
+
+
+class BooksTakenOffTheSite(unittest.TestCase):
+    def test_replaced_in_any_catalog_stays_hidden_withdrawn_is_marked(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            catalogs = []
+            for name, records in [
+                ("flibusta", record("Eden", deleted="1") + record("Fiasco", deleted="1")
+                 # FILE 999 instead of 100: a book file the archive does not hold
+                 + record("Gone", deleted="1").replace("\x04100\x041\x04", "\x04999\x041\x04", 1)),
+                ("librusec", record(" EDEN ")),  # the same book, undeleted, elsewhere
+            ]:
+                os.makedirs(os.path.join(tmp, name))
+                inpx = os.path.join(tmp, name, "lib.inpx")
+                with zipfile.ZipFile(inpx, "w") as zf:
+                    zf.writestr("a.inp", records)
+                add_book_files(inpx)
+                catalogs.append(inpx)
+            with zipfile.ZipFile(os.path.join(tmp, "flibusta", "a.zip"), "w") as zf:
+                zf.writestr("100.fb2", "Eden's and Fiasco's file; none for Gone's 999.fb2")
+            index = os.path.join(tmp, "search.db")
+            bot.search_index.build(index, catalogs, inpx_common.get_inpx_signatures(catalogs))
+            found, _ = bot.search_index.search(index, catalogs, ["lem"], [], 100)
+        self.assertEqual(sorted((m["title"].strip(), m["withdrawn"]) for m in found),
+                         [("EDEN", False), ("Fiasco", True)])
+
+    async def _list_lines(self, matches):
+        message = SimpleNamespace(reply_text=mock.AsyncMock())
+        with mock.patch.multiple(bot, BOT_USERNAME="testbot", SEARCH_RESULTS_MESSAGE_DELAY_SECONDS=0):
+            await bot.send_matches_list(message, matches, False, "aaaaaaaa", header_prefix="M")
+        return message.reply_text.await_args.args[0].splitlines()[1:]
+
+    def test_marked_in_lists_and_sorted_after_the_other_editions(self):
+        book = {"author": "Лем", "title": "Солярис", "ext": "fb2", "lang": "ru",
+                "container_relpath": "a.zip", "inpx_path": "/l/a.inpx"}
+        matches = bot.dedupe_and_sort_matches([
+            dict(book, lib_id="1", withdrawn=True), dict(book, lib_id="2", withdrawn=False)])
+        self.assertEqual([m["lib_id"] for m in matches], ["2", "1"])
+        lines = asyncio.run(self._list_lines(matches))
+        self.assertRegex(lines[0], r"\[ru <a href=.*>fb2</a>\]$")
+        self.assertRegex(lines[1], r"\[ru <a href=.*>fb2</a> · снята\]$")
 
 
 class IndexFallback(unittest.TestCase):

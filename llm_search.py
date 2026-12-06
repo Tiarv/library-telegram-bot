@@ -75,7 +75,9 @@ Russian spellings of foreign names vary: if a surname finds little, try the \
 other spellings (Герберт and Херберт, Уир and Вейр) or the title alone. There is \
 no field syntax (lang:en does not work); the lang column of the results \
 gives each edition's language. If the user asked for particular languages, \
-include only editions in those.
+include only editions in those. A line ending in "| withdrawn" is a book its \
+library took off its website (often on a copyright complaint); the file is \
+here, so offer it like any other edition.
 
 In finish.answer, reply briefly in the user's language and say why you \
 picked these books; if nothing fitting was found, say so. Write it as plain \
@@ -325,6 +327,8 @@ def describe_record(record_id: int, rec: dict) -> str:
         series += f" #{field_at(4)}"
     columns = [rec.get("author", "").rstrip(":"), rec.get("title", ""), series,
                field_at(1), rec.get("lang", ""), rec.get("ext", "")]
+    if rec.get("withdrawn"):
+        columns.append("withdrawn")
     return f"{record_id} | " + " | ".join(columns)
 
 

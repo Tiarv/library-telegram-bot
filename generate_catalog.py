@@ -14,6 +14,7 @@ leaves the bot without a catalog.
 from __future__ import annotations
 
 import csv
+import functools
 import json
 import logging
 import os
@@ -47,7 +48,7 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CACHE_DIR = inpx_common.CACHE_DIR
 CATALOG_META_PATH = inpx_common.CATALOG_META_PATH
 SEARCH_INDEX_PATH = inpx_common.SEARCH_INDEX_PATH
-CATALOG_VERSION = 3  # bump if CSV schema changes
+CATALOG_VERSION = 4  # bump if CSV schema or what gets exported changes
 
 
 # --- INPX signatures / metadata ---
@@ -186,7 +187,7 @@ class _CountingCsvWriter:
 
 
 def generate_catalog_parts(
-    inpx_files: List[str], generation_stamp: str
+    inpx_files: List[str], generation_stamp: str, undeleted: set
 ) -> List[str]:
     """
     Generate catalog in multiple parts:
@@ -298,7 +299,9 @@ def generate_catalog_parts(
             source_name = "/".join(inpx_path.split(os.sep)[-2:])
             cols = columns[inpx_path]
 
-            # Skip deleted records exactly like the bot's search does.
+            # Deleted records like the bot's search index has them: replaced
+            # versions are left out, books taken off the site are kept (their
+            # DEL column says so). `undeleted`: inpx_common.undeleted_title_keys.
             del_index = inpx_common.find_field_index(
                 inpx_path, "DEL", inpx_common.DEFAULT_DEL_INDEX
             )
@@ -307,11 +310,13 @@ def generate_catalog_parts(
             # fail the whole run so the previous catalog is kept, instead
             # of saving a catalog with silently missing rows.
             for inner_name, _, line in inpx_common.iter_inpx_lines(inpx_path):
-                if inpx_common.is_deleted_record(line, del_index):
-                    continue
-
                 parts = inpx_common.split_record(line)
                 if parts is None:
+                    continue
+                if inpx_common.is_deleted_record(line, del_index) and (
+                    len(parts) < 3
+                    or inpx_common.title_key(parts[0], parts[2]) in undeleted
+                ):
                     continue
 
                 # By column name; zip() drops fields beyond the known columns.
@@ -355,13 +360,13 @@ def generate_catalog_parts(
     return part_paths
 
 
-def update_search_index(inpx_files: List[str], sigs: List[Dict[str, Any]]) -> None:
+def update_search_index(inpx_files: List[str], sigs: List[Dict[str, Any]], undeleted) -> None:
     """Rebuild the bot's search index if the catalogs changed since it was built."""
     if search_index.is_current(SEARCH_INDEX_PATH, sigs):
         logger.info("Search index is already current.")
         return
     logger.info("Building the search index...")
-    search_index.build(SEARCH_INDEX_PATH, inpx_files, sigs)
+    search_index.build(SEARCH_INDEX_PATH, inpx_files, sigs, undeleted())
 
 
 # --- Main entry point ---
@@ -387,11 +392,13 @@ def main() -> None:
 
     # os.stat raises for a vanished file: that must fail the run anyway.
     sigs = inpx_common.get_inpx_signatures(inpx_files)
+    # One pass over every catalog, only if the CSV or the index is rebuilt.
+    undeleted = functools.cache(lambda: inpx_common.undeleted_title_keys(inpx_files))
 
     meta = inpx_common.load_catalog_meta(CATALOG_META_PATH)
     if catalog_cache_is_valid(meta, sigs):
         logger.info("Catalog cache is already valid.")
-        update_search_index(inpx_files, sigs)
+        update_search_index(inpx_files, sigs, undeleted)
         return
 
     logger.info("Catalog cache is missing or outdated; regenerating...")
@@ -400,7 +407,7 @@ def main() -> None:
     before = os.listdir(CACHE_DIR) if os.path.isdir(CACHE_DIR) else []
     generation_stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
     try:
-        part_paths = generate_catalog_parts(inpx_files, generation_stamp)
+        part_paths = generate_catalog_parts(inpx_files, generation_stamp, undeleted())
         if not part_paths:
             logger.error("Failed to generate any catalog parts.")
             sys.exit(1)
@@ -421,7 +428,7 @@ def main() -> None:
     # Only now, with the new catalog and metadata in place, remove parts
     # left over from previous generations (or failed runs).
     cleanup_old_parts(meta["parts"])
-    update_search_index(inpx_files, sigs)
+    update_search_index(inpx_files, sigs, undeleted)
     logger.info("Done.")
 
 

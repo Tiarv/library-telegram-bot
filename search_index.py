@@ -9,7 +9,9 @@ substring of 3+ characters is looked up in the index, and every word
 lines exactly like the scan checks them.
 
 Only records whose book file is on disk and readable (the way /get finds
-it) are indexed. The index remembers every container's size and mtime, so
+it) are indexed. Deleted records are left out when another, undeleted
+record has the same author and title (a replaced version), and indexed
+as "withdrawn" otherwise: taken off the library's site, file still here. The index remembers every container's size and mtime, so
 the nightly job rebuilds it when an archive appears, changes or vanishes,
 not only when a catalog does.
 """
@@ -28,8 +30,8 @@ import inpx_common
 logger = logging.getLogger(__name__)
 
 # Bump when the schema or what gets indexed changes (2: no default FOLDER,
-# 3: only records whose book file is on disk).
-INDEX_VERSION = 3
+# 3: only records whose book file is on disk, 4: books taken off the site).
+INDEX_VERSION = 4
 # The trigram tokenizer cannot look up shorter strings.
 MIN_INDEXED_LEN = 3
 _TMP_PREFIX, _TMP_SUFFIX = ".search-", ".db.tmp"
@@ -88,20 +90,26 @@ def is_current(path: str, sigs: list[dict]) -> bool:
 
 
 def _insert(con: sqlite3.Connection, batch: list[tuple]) -> None:
-    con.executemany("INSERT INTO rec VALUES (?, ?, ?, ?)", batch)
+    con.executemany("INSERT INTO rec VALUES (?, ?, ?, ?, ?)", batch)
     con.executemany(
         "INSERT INTO fts(rowid, lc) VALUES (?, ?)",
-        ((rowid, line.casefold()) for rowid, _, _, line in batch),
+        ((rowid, line.casefold()) for rowid, _, _, line, _ in batch),
     )
 
 
-def build(path: str, inpx_files: list[str], sigs: list[dict]) -> None:
+def build(
+    path: str, inpx_files: list[str], sigs: list[dict], undeleted: set[int] | None = None
+) -> None:
     """
     Build the index into a temp file and rename it over `path`. Raises on
     any read or write error; the previous index then stays in place.
     `sigs` must be taken before the catalogs are read: a catalog changed
     during the build then leaves an index that no longer matches it.
+    `undeleted` is inpx_common.undeleted_title_keys(inpx_files), computed
+    here when not given.
     """
+    if undeleted is None:
+        undeleted = inpx_common.undeleted_title_keys(inpx_files)
     directory = os.path.dirname(os.path.abspath(path))
     os.makedirs(directory, mode=0o770, exist_ok=True)
     # Leftovers of a hard-killed build; nothing else would remove them.
@@ -124,7 +132,8 @@ def build(path: str, inpx_files: list[str], sigs: list[dict]) -> None:
                 PRAGMA synchronous = OFF;
                 CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT);
                 CREATE TABLE src(id INTEGER PRIMARY KEY, path TEXT, folder_index INTEGER);
-                CREATE TABLE rec(id INTEGER PRIMARY KEY, src INTEGER, inner TEXT, line TEXT);
+                CREATE TABLE rec(id INTEGER PRIMARY KEY, src INTEGER, inner TEXT, line TEXT,
+                                 withdrawn INTEGER);
                 -- size -1: no such file when the index was built
                 CREATE TABLE container(src INTEGER, relpath TEXT, size INTEGER, mtime REAL);
                 CREATE VIRTUAL TABLE fts USING fts5(
@@ -132,7 +141,7 @@ def build(path: str, inpx_files: list[str], sigs: list[dict]) -> None:
                 );
                 """
             )
-            rowid = left_out = 0
+            rowid = left_out = replaced = withdrawn = 0
             for src_id, inpx_path in enumerate(inpx_files):
                 # shortcut: a structure.info that fails to read while the rest
                 # of the INPX reads fine bakes the default positions in until
@@ -165,16 +174,21 @@ def build(path: str, inpx_files: list[str], sigs: list[dict]) -> None:
 
                 batch: list[tuple] = []
                 for inner, _, line in inpx_common.iter_inpx_lines(inpx_path):
-                    # Deleted records are never found by the search: leave them out.
-                    if inpx_common.is_deleted_record(line, del_index):
-                        continue
-                    # Neither are records whose book /get could not send.
+                    deleted = inpx_common.is_deleted_record(line, del_index)
                     rec = inpx_common.parse_inpx_record(line, folder_index, inner)
-                    if not rec or not book_on_disk(rec):
+                    if not rec:
+                        continue
+                    # A deleted version replaced by another would only add a duplicate.
+                    if deleted and inpx_common.title_key(rec["author"], rec["title"]) in undeleted:
+                        replaced += 1
+                        continue
+                    # Records whose book /get could not send are never shown.
+                    if not book_on_disk(rec):
                         left_out += 1
                         continue
                     rowid += 1
-                    batch.append((rowid, src_id, inner, line.rstrip("\r\n")))
+                    withdrawn += deleted
+                    batch.append((rowid, src_id, inner, line.rstrip("\r\n"), int(deleted)))
                     if len(batch) >= _BATCH:
                         _insert(con, batch)
                         batch.clear()
@@ -193,8 +207,9 @@ def build(path: str, inpx_files: list[str], sigs: list[dict]) -> None:
         os.replace(tmp, path)
         tmp = None
         logger.info(
-            "Search index built: %d records, %d without a book file on disk left out -> %s",
-            rowid, left_out, path,
+            "Search index built: %d records (%d of them taken off their library's site); "
+            "left out: %d replaced versions, %d without a book file on disk -> %s",
+            rowid, withdrawn, replaced, left_out, path,
         )
     finally:
         if tmp:
@@ -262,12 +277,12 @@ def search(
             # Quoted strings are literal in FTS5; a quote is escaped by doubling.
             query = " AND ".join('"' + n.replace('"', '""') + '"' for n in looked_up)
             rows = con.execute(
-                "SELECT r.src, r.inner, r.line FROM fts JOIN rec r ON r.id = fts.rowid "
+                "SELECT r.src, r.inner, r.line, r.withdrawn FROM fts JOIN rec r ON r.id = fts.rowid "
                 "WHERE fts MATCH ? ORDER BY fts.rowid",
                 (query,),
             )
             matches: list[dict] = []
-            for src, inner, line in rows:
+            for src, inner, line, withdrawn in rows:
                 line_cf = line.casefold()
                 if not all(n in line_cf for n in positive):
                     continue
@@ -280,9 +295,8 @@ def search(
                 # Same limit rule as the scan: one more match proves truncation.
                 if len(matches) >= max_collect:
                     return matches, True
-                matches.append(
-                    {**parsed, "inpx_path": inpx_path, "index_inner_name": inner}
-                )
+                matches.append({**parsed, "inpx_path": inpx_path, "index_inner_name": inner,
+                                "withdrawn": bool(withdrawn)})
             return matches, False
         finally:
             con.close()

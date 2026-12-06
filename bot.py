@@ -81,6 +81,10 @@ SEARCH_INDEX_PATH = inpx_common.SEARCH_INDEX_PATH
 MAX_MATCH_COLLECT = 9999
 MAX_MATCH_DISPLAY = 9999
 
+# Shown next to books their library took off its site (deleted in the
+# catalog, no other version) whose file is still in the archive.
+WITHDRAWN_MARK = "снята"
+
 # Telegram's hard limit for one message.
 TELEGRAM_MAX_MESSAGE_LEN = 4096
 
@@ -444,6 +448,10 @@ def search_in_inpx_records(pattern: str, max_collect: int = 100):
                 if negative_needles and any(n in line_cf for n in negative_needles):
                     continue
 
+                # shortcut: hides every deleted record, also books taken off
+                # the site that the index shows marked: telling them from
+                # replaced versions needs the whole catalog. Only matters
+                # while the index cannot answer.
                 if inpx_common.is_deleted_record(line, del_index):
                     continue
 
@@ -723,6 +731,8 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "/dump              Полный каталог всех книг (CSV в zip).\n"
         "/ask <запрос>      Поиск с ИИ по описанию своими словами (если настроен).\n"
         "/help              Показать эту справку.\n"
+        "\n"
+        f"«{WITHDRAWN_MARK}» в списке: книгу убрали с сайта библиотеки, но файл есть в архиве.\n"
     )
 
     await message.reply_text(
@@ -875,6 +885,7 @@ async def send_matches_list(
         # Editions of one book often differ only in language: show it.
         lang = (rec.get("lang") or "").strip()[:8]
         lang_html = f"{html.escape(lang)} " if lang else ""
+        mark_html = f" · {WITHDRAWN_MARK}" if rec.get("withdrawn") else ""
 
         # Deep-link for /info
         info_deeplink = f"https://t.me/{BOT_USERNAME}?start=info_{search_id}_{idx}"
@@ -885,10 +896,10 @@ async def send_matches_list(
             get_deeplink = f"https://t.me/{BOT_USERNAME}?start=get_{search_id}_{idx}"
             ext_html = (
                 f'[{lang_html}<a href="{html.escape(get_deeplink)}">'
-                f"{html.escape(ext_disp)}</a>]"
+                f"{html.escape(ext_disp)}</a>{mark_html}]"
             )
         else:
-            ext_html = f"[{lang_html}{html.escape(ext_disp)}]"
+            ext_html = f"[{lang_html}{html.escape(ext_disp)}{mark_html}]"
 
         fixed_len = len(index_html) + len(ext_html) + 2
         base_html = html.escape(
@@ -978,7 +989,9 @@ def dedupe_and_sort_matches(matches: list[dict]) -> list[dict]:
         rel = (r.get("container_relpath") or "").casefold()
         inpx_name = os.path.basename(r.get("inpx_path") or "").casefold()
         lib_id = (r.get("lib_id") or "").casefold()
-        return (author, title, ext, rel, inpx_name, lib_id)
+        # Books taken off their library's site after the other editions.
+        withdrawn = bool(r.get("withdrawn"))
+        return (author, title, withdrawn, ext, rel, inpx_name, lib_id)
 
     deduped_physical.sort(key=sort_key)
     return deduped_physical
@@ -1571,6 +1584,8 @@ async def info_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     lines.append(f"Выявленное расширение: {match.get('ext') or ('<?>' )}")
     lines.append("")
     lines.append(f"Действительный объем: {size_str}")
+    if match.get("withdrawn"):
+        lines.append("Снята с сайта библиотеки (в каталоге помечена удалённой), файл есть в архиве.")
 
     text = "\n".join(lines)
 

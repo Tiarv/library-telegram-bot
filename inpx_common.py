@@ -343,6 +343,33 @@ def is_deleted_record(line: str, del_index: int | None) -> bool:
     )
 
 
+# --- deleted records: replaced versions vs books taken off the site ---
+
+def title_key(author: str, title: str) -> int:
+    """A book's identity across versions and catalogs: author and title."""
+    return hash((author.strip().casefold(), title.strip().casefold()))
+
+
+def undeleted_title_keys(inpx_files: list[str]) -> set[int]:
+    """
+    title_key of every undeleted record in these catalogs. A deleted record
+    with one of these keys is a version replaced by another and stays hidden;
+    one without was taken off its library's site (often on a copyright
+    complaint) and is shown, marked. The keys are hashes, valid only in the
+    process that computed them. Errors propagate like iter_inpx_lines'.
+    """
+    keys: set[int] = set()
+    for path in inpx_files:
+        del_index = find_field_index(path, "DEL", DEFAULT_DEL_INDEX)
+        for _, _, line in iter_inpx_lines(path):
+            if is_deleted_record(line, del_index):
+                continue
+            parts = split_record(line)
+            if len(parts) > 2:
+                keys.add(title_key(parts[0], parts[2]))
+    return keys
+
+
 # --- container member helpers ---
 
 class _PatchedReader(io.RawIOBase):

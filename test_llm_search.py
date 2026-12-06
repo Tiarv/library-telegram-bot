@@ -218,6 +218,13 @@ class UsageAndResponsesApi(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.answer, "Ничего")
 
 
+class RecordLines(unittest.TestCase):
+    def test_withdrawn_books_are_flagged_for_the_model(self):
+        self.assertEqual(llm_search.describe_record(3, dict(SOLARIS, withdrawn=True)),
+                         "3 | Лем,Станислав | Солярис |  | sf | ru | fb2 | withdrawn")
+        self.assertTrue(llm_search.describe_record(3, SOLARIS).endswith("| ru | fb2"))
+
+
 class Ranking(unittest.TestCase):
     def test_the_book_itself_comes_before_namesakes_and_sequels(self):
         def rec(author, title):

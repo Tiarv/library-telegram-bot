@@ -150,11 +150,14 @@ class Generator(unittest.TestCase):
         gc.main()
         self.assertFalse(os.path.exists(stray))
 
-    def test_catalog_is_split_and_skips_deleted_records(self):
+    def test_catalog_is_split_and_skips_replaced_versions(self):
+        # A deleted record with an undeleted twin (same author and title) is a
+        # replaced version: left out. Without one it was taken off the site:
+        # kept, its DEL column says so.
         self.write_inpx(
             "a.inp",
-            record("One") + record("Two") + record("Gone", deleted="1")
-            + record("Three") + record("Four"),
+            record("One") + record("Two", deleted="1") + record("Two")
+            + record("Three") + record("Taken off", deleted="1"),
         )
         with mock.patch.object(gc, "ROWS_PER_PART", 2):
             gc.main()
@@ -170,7 +173,7 @@ class Generator(unittest.TestCase):
                     row[-2:], ["/".join(self.inpx.split(os.sep)[-2:]), "a.inp"]
                 )
             titles.append([row[2] for row in rows[1:]])
-        self.assertEqual(titles, [["One", "Two"], ["Three", "Four"]])
+        self.assertEqual(titles, [["One", "Two"], ["Three", "Taken off"]])
 
     def test_libraries_with_different_layouts_keep_their_columns(self):
         other = os.path.join(os.path.dirname(self.inpx), "other.inpx")
@@ -218,7 +221,7 @@ class Generator(unittest.TestCase):
         return None if found is None else [m["title"] for m in found[0]]
 
     def test_built_with_the_catalog_and_rebuilt_only_when_it_changes(self):
-        self.write_inpx("a.inp", record("Solaris") + record("Gone", deleted="1"))
+        self.write_inpx("a.inp", record("Solaris") + record("Solaris", deleted="1"))
         add_book_files(self.inpx)
         gc.main()
         self.assertEqual(self.indexed_titles(), ["Solaris"])
