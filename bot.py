@@ -624,16 +624,35 @@ def _fit_escaped(plain: str, budget: int) -> str:
     return plain[:lo]
 
 
+async def _send_with_one_retry(send) -> None:
+    """
+    Run `send` once; on a Telegram flood pause or a network error, wait
+    and run it once more (a timeout may mean the message did arrive: a
+    repeated message is better than a lost one). BadRequest is re-raised
+    untouched: Telegram refused the message itself, a retry cannot help.
+    A failure of the retry propagates to the caller's own handling.
+    """
+    try:
+        await send()
+    except BadRequest:
+        raise
+    except RetryAfter as e:
+        await asyncio.sleep(e.retry_after)
+        await send()
+    except NetworkError:
+        await asyncio.sleep(SEND_RETRY_DELAY_SECONDS)
+        await send()
+
+
 async def _send_html_chunk(message, text_html: str) -> None:
     """
     Send one HTML message of a result list. Never slices HTML markup: if
     a chunk is somehow over Telegram's hard limit (a bug elsewhere), fall
     back to plain text instead of corrupting entities/tags.
 
-    A long list takes many minutes to send, so a failed send is retried
-    once (a timeout may mean the message did arrive: a repeated chunk is
-    better than a lost rest). If the list still breaks off, the user is
-    told that it is incomplete.
+    Sends go through _send_with_one_retry (a long list takes many minutes
+    to send). If the list still breaks off, the user is told that it is
+    incomplete.
     """
     text, kwargs = text_html, {"parse_mode": ParseMode.HTML}
     if len(text_html) > TELEGRAM_MAX_MESSAGE_LEN:
@@ -647,16 +666,7 @@ async def _send_html_chunk(message, text_html: str) -> None:
         await message.reply_text(text, disable_web_page_preview=True, **kwargs)
 
     try:
-        try:
-            await send()
-        except BadRequest:
-            raise  # Telegram refused the message itself: a retry cannot help
-        except RetryAfter as e:
-            await asyncio.sleep(e.retry_after)
-            await send()
-        except NetworkError:
-            await asyncio.sleep(SEND_RETRY_DELAY_SECONDS)
-            await send()
+        await _send_with_one_retry(send)
     except TelegramError:
         try:
             await message.reply_text(
@@ -696,7 +706,7 @@ async def send_matches_list(
     matches: list[dict],
     truncated: bool,
     search_id: str,
-    header_prefix: str = "Multiple matches",
+    header_prefix: str,
 ) -> None:
     total_matches = len(matches)
 
@@ -1473,21 +1483,11 @@ async def export_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
             )
 
             async def send_part() -> None:
+                f.seek(0)  # a failed upload leaves the file at its end
                 await message.reply_document(document=f, filename=name, caption=caption)
 
             try:
-                try:
-                    await send_part()
-                except RetryAfter as e:
-                    # One retry, as late as Telegram asks for (see
-                    # _send_html_chunk, which does the same for result lists).
-                    await asyncio.sleep(e.retry_after)
-                    f.seek(0)  # the failed upload left the file at its end
-                    await send_part()
-                except NetworkError:
-                    await asyncio.sleep(SEND_RETRY_DELAY_SECONDS)
-                    f.seek(0)
-                    await send_part()
+                await _send_with_one_retry(send_part)
             except Exception as e:
                 logger.error("Failed to send catalog part %s: %s", name, e)
                 await message.reply_text(

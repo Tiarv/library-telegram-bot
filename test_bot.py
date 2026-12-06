@@ -59,6 +59,25 @@ class DeepLinks(unittest.IsolatedAsyncioTestCase):
         pickfmt.assert_awaited_once()
         self.assertEqual(context.args, ["1"])
 
+    async def test_malformed_link_parameter_is_refused(self):
+        update = fake_update("/start get_zzzzzzzz_1")
+        with mock.patch.object(bot, "pickfmt", mock.AsyncMock()) as pickfmt:
+            await bot.start(update, SimpleNamespace(args=["get_zzzzzzzz_1"]))
+        pickfmt.assert_not_awaited()
+        self.assertIn(
+            "Неверный параметр ссылки",
+            update.effective_message.reply_text.await_args[0][0],
+        )
+
+
+class StrictNumbers(unittest.TestCase):
+    def test_parse_index_rejects_what_int_would_accept(self):
+        self.assertEqual(bot._parse_index("1"), 1)
+        self.assertEqual(bot._parse_index("-12"), -12)
+        for bad in ("1_0", "١", "1.5", "", "+1", " 1", "12345678"):
+            with self.subTest(bad=bad):
+                self.assertIsNone(bot._parse_index(bad))
+
 
 class BareFind(unittest.IsolatedAsyncioTestCase):
     async def test_find_without_words_shows_usage_and_does_not_search(self):
@@ -461,7 +480,7 @@ class ResultList(unittest.IsolatedAsyncioTestCase):
         with mock.patch.multiple(
             bot, BOT_USERNAME="testbot", SEARCH_RESULTS_MESSAGE_DELAY_SECONDS=0
         ):
-            await bot.send_matches_list(message, matches, False, "aaaaaaaa")
+            await bot.send_matches_list(message, matches, False, "aaaaaaaa", header_prefix="Matches")
 
         calls = message.reply_text.await_args_list
         self.assertGreater(len(calls), 1)
@@ -480,7 +499,7 @@ class ResultList(unittest.IsolatedAsyncioTestCase):
         matches = [{"author": "Lem", "title": "Solaris", "ext": "fb2"}]
         with mock.patch.object(bot.asyncio, "sleep", mock.AsyncMock()) as sleep:
             try:
-                await bot.send_matches_list(message, matches, False, "aaaaaaaa")
+                await bot.send_matches_list(message, matches, False, "aaaaaaaa", header_prefix="Matches")
                 error = None
             except Exception as e:
                 error = e
@@ -503,12 +522,30 @@ class ResultList(unittest.IsolatedAsyncioTestCase):
         self.assertIn("оборван", texts[-1])  # the user is told
 
 
+class LongText(unittest.IsolatedAsyncioTestCase):
+    async def test_long_text_fits_every_message_and_arrives_whole(self):
+        text = "Метаданные книги:\n" + "поле: значение\n" * 900
+        self.assertGreater(len(text), bot.TELEGRAM_MAX_MESSAGE_LEN)
+        message = SimpleNamespace(reply_text=mock.AsyncMock())
+
+        await bot.send_long_text(message, text)
+
+        calls = message.reply_text.await_args_list
+        self.assertGreater(len(calls), 1)
+        rejoined = ""
+        for i, call in enumerate(calls):
+            chunk = call.args[0]
+            self.assertLessEqual(len(chunk), bot.TELEGRAM_MAX_MESSAGE_LEN)
+            rejoined += chunk[len(bot.CONTINUATION_PREFIX):] if i else chunk
+        self.assertEqual(rejoined, text)
+
+
 class DisplayCap(unittest.IsolatedAsyncioTestCase):
     async def test_results_hidden_by_display_cap_are_noted(self):
         message = SimpleNamespace(reply_text=mock.AsyncMock())
         matches = [{"author": "Lem", "title": "Solaris", "ext": "fb2"}] * 5
         with mock.patch.object(bot, "MAX_MATCH_DISPLAY", 2):
-            await bot.send_matches_list(message, matches, False, "aaaaaaaa")
+            await bot.send_matches_list(message, matches, False, "aaaaaaaa", header_prefix="Matches")
         header = message.reply_text.await_args_list[0].args[0]
         self.assertIn("Показаны только первые 2", header)
 
