@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import re
+import secrets
 import logging
 import configparser
 import time
@@ -21,6 +22,7 @@ import inpx_common
 from telegram.error import TelegramError
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, BotCommand
 from telegram.constants import ParseMode
+from telegram.helpers import effective_message_type
 from telegram.ext import (
     ApplicationBuilder,
     Application,
@@ -38,16 +40,6 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 logging.getLogger("httpx").setLevel(logging.WARNING)
 
-KNOWN_COMMANDS = {
-    "start",
-    "help",
-    "lookup", "look", "search", "find", "l", "s", "f",
-    "pick", "get", "p", "g",
-    "info",
-    "compare",
-    "export", "catalog", "dump",
-}
-
 # Populated from bot.conf
 ALLOWED_USER_IDS: set[int] = set()
 INPX_FILES: list[str] = []
@@ -55,8 +47,13 @@ BOT_TOKEN: str | None = None
 BOT_USERNAME: str | None = None
 
 # Cache of last search results per (chat_id, user_id)
-# key: (chat_id, user_id) -> (list of match dicts, search_was_truncated)
-MATCH_CACHE: dict[tuple[int, int], tuple[list[dict], bool]] = {}
+# key: (chat_id, user_id) -> (list of match dicts, search_was_truncated, search_id)
+# search_id is embedded in result links/buttons so that links from an older
+# search cannot silently resolve against a newer one.
+MATCH_CACHE: dict[tuple[int, int], tuple[list[dict], bool, str]] = {}
+
+# ebook-convert is CPU- and memory-hungry: never run two at once.
+CONVERT_LOCK = asyncio.Lock()
 
 CACHE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cache")
 CATALOG_META_PATH = os.path.join(CACHE_DIR, "catalog_meta.json")
@@ -114,9 +111,8 @@ def format_mb(bytes_size: int) -> str:
 
 def get_book_size_for_match(match: dict) -> int | None:
     """
-    Return the extracted (decompressed) size of the book in bytes, or
-    None if the book cannot be located or read. Streams the member in
-    chunks instead of materialising the whole book in memory or on disk.
+    Return the extracted (decompressed) size of the book in bytes, as
+    recorded in its container zip, or None if the book cannot be located.
     """
     container_path = inpx_common.resolve_container_path(
         match["inpx_path"], match["container_relpath"]
@@ -131,16 +127,7 @@ def get_book_size_for_match(match: dict) -> int | None:
             )
             if not member_name:
                 return None
-            with cf.open(member_name, "r") as src:
-                return inpx_common.copy_member_stream(src)
-    except inpx_common.ExtractTooLargeError:
-        logger.warning(
-            "Book %s in %s exceeds the extraction limit of %d bytes",
-            match.get("inner_book_name"),
-            container_path,
-            inpx_common.MAX_EXTRACT_BYTES,
-        )
-        return None
+            return cf.getinfo(member_name).file_size
     except Exception as e:
         logger.warning(
             "Failed to measure book %s in %s: %s",
@@ -149,6 +136,13 @@ def get_book_size_for_match(match: dict) -> int | None:
             e,
         )
         return None
+
+
+def _too_big_text(size: int) -> str:
+    return (
+        f"Файл занимает {format_mb(size)}, а Telegram принимает от ботов "
+        f"не больше {format_mb(TELEGRAM_DOC_LIMIT_BYTES)}."
+    )
 
 
 def build_safe_caption(prefix: str, match: dict) -> str:
@@ -332,17 +326,9 @@ def search_in_inpx_records(pattern: str, max_collect: int = 100):
     - Lines are decoded as utf-8 with a cp1251 fallback (see
       inpx_common.decode_inpx_bytes), so Cyrillic catalogs work.
 
-    Deletion handling (see inpx_common.check_deleted_and_maybe_parse):
-
-      1) If structure.info is available:
-            - find field named DEL (case-insensitive);
-            - if that field == "1" -> record is treated as deleted and skipped.
-
-      2) If structure.info is NOT available:
-            - look at field #9 (1-based) and then at the last field:
-              * if such a field == "1", parse the record, resolve the book file;
-              * if the file cannot be resolved, treat the record as deleted.
-            - if the file exists, keep the record (even if the flag is "1").
+    Records whose DEL field is "1" are skipped. The DEL and FOLDER
+    positions come from structure.info, with defaults when it is missing
+    (see inpx_common.find_field_index).
     """
     matches: list[dict] = []
     truncated = False
@@ -366,73 +352,46 @@ def search_in_inpx_records(pattern: str, max_collect: int = 100):
             logger.warning("INPX file not found: %s", inpx_path)
             continue
 
-        # Try to discover DEL field index from structure.info
-        del_index = inpx_common.find_del_index(inpx_path)
+        del_index = inpx_common.find_field_index(
+            inpx_path, "DEL", inpx_common.DEFAULT_DEL_INDEX
+        )
+        folder_index = inpx_common.find_field_index(
+            inpx_path, "FOLDER", inpx_common.DEFAULT_FOLDER_INDEX
+        )
 
         try:
-            with zipfile.ZipFile(inpx_path, "r") as zf:
-                for index_inner_name in zf.namelist():
-                    if (
-                        os.path.basename(index_inner_name)
-                        in inpx_common.INPX_METADATA_BASENAMES
-                    ):
-                        continue
-                    try:
-                        with zf.open(index_inner_name, "r") as f:
-                            for raw_line in f:
-                                line = inpx_common.decode_inpx_bytes(raw_line)
+            for index_inner_name, _, line in inpx_common.iter_inpx_lines(
+                inpx_path, skip_unreadable=True
+            ):
+                line_cf = line.casefold()
 
-                                line_stripped = line.strip()
-                                if not line_stripped:
-                                    continue
+                # AND filter: all positive needles must be present
+                if not all(n in line_cf for n in positive_needles):
+                    continue
 
-                                line_cf = line.casefold()
+                # NOT filter: none of the negative needles may be present
+                if negative_needles and any(n in line_cf for n in negative_needles):
+                    continue
 
-                                # AND filter: all positive needles must be present
-                                if not all(n in line_cf for n in positive_needles):
-                                    continue
+                if inpx_common.is_deleted_record(line, del_index):
+                    continue
 
-                                # NOT filter: none of the negative needles may be present
-                                if negative_needles and any(
-                                    n in line_cf for n in negative_needles
-                                ):
-                                    continue
+                parsed = inpx_common.parse_inpx_record(
+                    line, folder_index, index_inner_name
+                )
+                if not parsed:
+                    continue
 
-                                # --- deletion handling in shared helper ---
-                                is_deleted, parsed_for_reuse = (
-                                    inpx_common.check_deleted_and_maybe_parse(
-                                        inpx_path=inpx_path,
-                                        line=line,
-                                        line_stripped=line_stripped,
-                                        del_index=del_index,
-                                    )
-                                )
-                                if is_deleted:
-                                    continue
+                record = {
+                    **parsed,
+                    "inpx_path": inpx_path,
+                    "index_inner_name": index_inner_name,
+                }
+                matches.append(record)
 
-                                # --- normal parse / add to results ---
-                                parsed = parsed_for_reuse or inpx_common.parse_inpx_record(line)
-                                if not parsed:
-                                    continue
-
-                                record = {
-                                    **parsed,
-                                    "inpx_path": inpx_path,
-                                    "index_inner_name": index_inner_name,
-                                }
-                                matches.append(record)
-
-                                if len(matches) >= max_collect:
-                                    truncated = True
-                                    return matches, truncated
-                    except Exception as e:
-                        logger.warning(
-                            "Failed to read inner file %s in %s: %s",
-                            index_inner_name,
-                            inpx_path,
-                            e,
-                        )
-                        continue
+                if len(matches) >= max_collect:
+                    truncated = True
+                    return matches, truncated
         except Exception as e:
             logger.warning("Failed to open INPX file %s: %s", inpx_path, e)
             continue
@@ -440,24 +399,20 @@ def search_in_inpx_records(pattern: str, max_collect: int = 100):
     return matches, truncated
 
 
-def _get_catalog_generation_for_search_cache() -> str | None:
+def _get_catalog_generation_for_search_cache() -> str:
     """
-    Read catalog_meta.json and return its 'generated_at' field as a string.
-    Used to invalidate the search cache when catalog changes.
-
-    If metadata is missing or unreadable, returns None.
+    Fingerprint of the configured INPX files (path, size, mtime). The
+    search cache is dropped whenever it changes, i.e. as soon as a
+    catalog is replaced or the configured file set differs.
     """
-    try:
-        if os.path.isfile(CATALOG_META_PATH):
-            with open(CATALOG_META_PATH, "r", encoding="utf-8") as f:
-                meta = json.load(f)
-            if isinstance(meta, dict):
-                gen = meta.get("generated_at")
-                if gen is not None:
-                    return str(gen)
-    except Exception as e:
-        logger.warning("Failed to read catalog metadata for search cache: %s", e)
-    return None
+    sigs: list[str] = []
+    for path in INPX_FILES:
+        try:
+            st = os.stat(path)
+            sigs.append(f"{path}:{st.st_size}:{st.st_mtime_ns}")
+        except OSError:
+            sigs.append(f"{path}:missing")
+    return "|".join(sigs)
 
 
 def _search_cache_key(pattern: str, max_matches: int) -> str:
@@ -576,12 +531,6 @@ def _save_search_cache_to_disk(force: bool = False) -> None:
         entries = OrderedDict(SEARCH_CACHE)
         generation = SEARCH_CACHE_GENERATION
 
-    payload = {
-        "schema": SEARCH_CACHE_SCHEMA,
-        "catalog_generation": generation,
-        "entries": entries,
-    }
-
     try:
         os.makedirs(CACHE_DIR, exist_ok=True)
         fd, tmp_path = tempfile.mkstemp(
@@ -589,7 +538,22 @@ def _save_search_cache_to_disk(force: bool = False) -> None:
         )
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as f:
-                json.dump(payload, f, ensure_ascii=False)
+                # One json.dumps per entry: about 3x faster than json.dump
+                # (which uses the slow streaming encoder), while encoding
+                # the whole cache as one string would need ~250 MB extra
+                # memory at the size cap.
+                f.write(
+                    f'{{"schema": {SEARCH_CACHE_SCHEMA}, '
+                    f'"catalog_generation": {json.dumps(generation)}, "entries": {{'
+                )
+                sep = ""
+                for key, entry in entries.items():
+                    f.write(
+                        f"{sep}{json.dumps(key)}: "
+                        f"{json.dumps(entry, ensure_ascii=False)}"
+                    )
+                    sep = ","
+                f.write("}}")
             os.chmod(tmp_path, 0o640)
             os.replace(tmp_path, SEARCH_CACHE_PATH)
         except BaseException:
@@ -614,7 +578,7 @@ def run_search_with_persistent_cache(
     Synchronous helper for use via asyncio.to_thread.
 
     - Uses a process-wide, size-bounded cache persisted to disk atomically.
-    - Cache is invalidated whenever catalog_meta.json 'generated_at' changes.
+    - Cache is invalidated whenever the INPX files change (size/mtime).
     - Falls back to search_in_inpx_records(...) on cache miss.
     """
     global _SEARCH_CACHE_DIRTY
@@ -639,7 +603,6 @@ def run_search_with_persistent_cache(
     matches, truncated = search_in_inpx_records(pattern, max_matches)
 
     entry = {
-        "pattern": pattern,
         "matches": matches,
         "truncated": truncated,
     }
@@ -841,16 +804,26 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
         # Strict validation: int() alone would also accept "1_0" or
         # non-ASCII digits.
-        deep_link = re.fullmatch(r"(get|info)_([0-9]{1,6})", arg)
+        deep_link = re.fullmatch(r"(get|info)_([0-9a-f]{8})_([0-9]{1,6})", arg)
         if deep_link:
-            kind, index = deep_link.group(1), int(deep_link.group(2))
+            kind, search_id = deep_link.group(1), deep_link.group(2)
+            index = int(deep_link.group(3))
 
-            # Pretend user ran "/get <index>" or "/info <index>"
-            context.args = [str(index)]
-            if kind == "get":
-                await pickfmt(update, context)
+            key = _cache_key_from_update(update)
+            cached = MATCH_CACHE.get(key) if key is not None else None
+            if cached is None or cached[2] != search_id:
+                # Link from an older search: its number means another book now.
+                if message:
+                    await message.reply_text(
+                        "Эта ссылка из старого поиска. Повторите поиск."
+                    )
             else:
-                await info_cmd(update, context)
+                # Pretend user ran "/get <index>" or "/info <index>"
+                context.args = [str(index)]
+                if kind == "get":
+                    await pickfmt(update, context)
+                else:
+                    await info_cmd(update, context)
 
             if message:
                 try:
@@ -890,25 +863,6 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         f"<pre>{html.escape(help_text)}</pre>",
         parse_mode=ParseMode.HTML,
     )
-
-
-async def unknown_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    message = update.effective_message
-    if message is None or not message.text:
-        return
-
-    cmd_token = message.text.strip().split()[0]
-    if not cmd_token.startswith("/"):
-        return
-
-    cmd = cmd_token[1:]
-    if "@" in cmd:
-        cmd = cmd.split("@", 1)[0]
-
-    if cmd in KNOWN_COMMANDS:
-        return
-
-    await help_cmd(update, context)
 
 
 def _cache_key_from_update(update: Update) -> tuple[int, int] | None:
@@ -990,6 +944,7 @@ async def send_matches_list(
     message,
     matches: list[dict],
     truncated: bool,
+    search_id: str,
     header_prefix: str = "Multiple matches",
 ) -> None:
     total_matches = len(matches)
@@ -1014,12 +969,12 @@ async def send_matches_list(
 
         if BOT_USERNAME:
             # Deep-link for /info
-            info_deeplink = f"https://t.me/{BOT_USERNAME}?start=info_{idx}"
+            info_deeplink = f"https://t.me/{BOT_USERNAME}?start=info_{search_id}_{idx}"
             index_html = f'<a href="{html.escape(info_deeplink)}">{idx})</a>'
 
             # Deep-link for /get on the extension, if we know it
             if ext != "<?>":
-                get_deeplink = f"https://t.me/{BOT_USERNAME}?start=get_{idx}"
+                get_deeplink = f"https://t.me/{BOT_USERNAME}?start=get_{search_id}_{idx}"
                 ext_html = (
                     f'[<a href="{html.escape(get_deeplink)}">'
                     f"{html.escape(ext_disp)}</a>]"
@@ -1088,8 +1043,8 @@ def dedupe_and_sort_matches(matches: list[dict]) -> list[dict]:
       - same full list of fields
 
     Stage 2: if multiple records effectively point to the same physical
-    book file (same FOLDER/its numeric analog + same LIBID/its numeric analog),
-    keep only the first one.
+    book file (same library directory + same FOLDER/its numeric analog +
+    same LIBID/its numeric analog), keep only the first one.
 
     Then sort results to make similar items cluster together.
     """
@@ -1113,7 +1068,7 @@ def dedupe_and_sort_matches(matches: list[dict]) -> list[dict]:
     # --- Stage 2: duplicates by physical location (FOLDER + LIBID) ---
     # FOLDER's analog: container_relpath
     # LIBID's analog: lib_id
-    seen_physical: set[tuple[str, str]] = set()
+    seen_physical: set[tuple[str, str, str]] = set()
     deduped_physical: list[dict] = []
 
     for rec in deduped:
@@ -1122,7 +1077,13 @@ def dedupe_and_sort_matches(matches: list[dict]) -> list[dict]:
 
         # Only consider as "same physical book" if we know BOTH
         if folder and lib_id:
-            key2 = (folder.casefold(), lib_id.casefold())
+            # The INPX directory keeps unrelated libraries apart: the same
+            # archive name and id elsewhere is a different book.
+            key2 = (
+                os.path.dirname(rec.get("inpx_path") or ""),
+                folder.casefold(),
+                lib_id.casefold(),
+            )
             if key2 in seen_physical:
                 # Another record that points to the same book file in the library structure
                 # -> drop it, keep only the first one we saw
@@ -1159,11 +1120,11 @@ async def check_inpx(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     if message is None:
         return
 
-    if context.args:
+    # context.args is None only for plain text messages (no command).
+    if context.args is not None:
         args = list(context.args)
     else:
-        text = (message.text or "").strip()
-        args = text.split() if text else []
+        args = (message.text or "").split()
 
     if not args:
         await message.reply_text(
@@ -1216,9 +1177,10 @@ async def check_inpx(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     matches = dedupe_and_sort_matches(matches)
     total_matches = len(matches)
 
+    search_id = secrets.token_hex(4)
     key = _cache_key_from_update(update)
     if key is not None:
-        MATCH_CACHE[key] = (matches, truncated)
+        MATCH_CACHE[key] = (matches, truncated, search_id)
 
     if total_matches > CHECK_CONFIRM_THRESHOLD and not show_all:
         header_lines = [
@@ -1231,7 +1193,7 @@ async def check_inpx(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
                 [
                     InlineKeyboardButton(
                         text="Show all results (+all)",
-                        callback_data="show_all_results",
+                        callback_data=f"show_all_results:{search_id}",
                     )
                 ]
             ]
@@ -1247,6 +1209,7 @@ async def check_inpx(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         message=message,
         matches=matches,
         truncated=truncated,
+        search_id=search_id,
         header_prefix="Matches",
     )
 
@@ -1284,17 +1247,21 @@ async def show_all_results_callback(
 
     key = _cache_key_from_update(update)
     cached = MATCH_CACHE.get(key) if key is not None else None
-    if not cached or not cached[0]:
+    # The button carries the id of the search it belongs to; a button from
+    # an older search must not list the newest results.
+    button_search_id = (query.data or "").partition(":")[2]
+    if not cached or not cached[0] or cached[2] != button_search_id:
         await message.reply_text(
             "Результаты поиска недоступны. Повторите поиск еще раз."
         )
         return
 
-    matches, truncated = cached
+    matches, truncated, search_id = cached
     await send_matches_list(
         message,
         matches,
         truncated=truncated,
+        search_id=search_id,
         header_prefix="Все совпадения",
     )
 
@@ -1364,6 +1331,12 @@ async def pickfmt(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         send_original = True
 
     if send_original:
+        # Do not unpack and upload what Telegram will reject anyway.
+        size = await asyncio.to_thread(get_book_size_for_match, match)
+        if size is not None and size > TELEGRAM_DOC_LIMIT_BYTES:
+            await message.reply_text(_too_big_text(size))
+            return
+
         tmp_book_path, send_name = await asyncio.to_thread(
             extract_book_for_match,
             match,
@@ -1402,11 +1375,12 @@ async def pickfmt(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
 
     # Otherwise: convert to requested format
-    tmp_out_path, send_name = await asyncio.to_thread(
-        extract_and_convert_to_format,
-        match,
-        target_format,
-    )
+    async with CONVERT_LOCK:
+        tmp_out_path, send_name = await asyncio.to_thread(
+            extract_and_convert_to_format,
+            match,
+            target_format,
+        )
 
     if not tmp_out_path:
         await message.reply_text(
@@ -1415,6 +1389,10 @@ async def pickfmt(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
 
     try:
+        size = os.path.getsize(tmp_out_path)
+        if size > TELEGRAM_DOC_LIMIT_BYTES:
+            await message.reply_text(_too_big_text(size))
+            return
         with open(tmp_out_path, "rb") as f:
             await message.reply_document(
                 document=f,
@@ -1751,72 +1729,28 @@ async def export_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 
 
 async def log_any_update(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Logging only: never reply from here."""
     user = update.effective_user
     chat = update.effective_chat
     message = update.effective_message
-
-    user_id = user.id if user else None
-    username = user.username if user else None
-    first_name = getattr(user, "first_name", None) if user else None
-    last_name = getattr(user, "last_name", None) if user else None
-
-    chat_id = chat.id if chat else None
-    chat_type = chat.type if chat else None
-
-    text = None
-    content_type = None
-
-    if message:
-        if message.text:
-            text = message.text
-            content_type = "text"
-        elif message.caption:
-            text = message.caption
-            # some kind of media with caption
-            if message.document:
-                content_type = "document"
-            elif message.photo:
-                content_type = "photo"
-            elif message.audio:
-                content_type = "audio"
-            elif message.video:
-                content_type = "video"
-            else:
-                content_type = "media"
-        else:
-            # non-text, non-caption content
-            if message.document:
-                content_type = "document"
-            elif message.photo:
-                content_type = "photo"
-            elif message.audio:
-                content_type = "audio"
-            elif message.video:
-                content_type = "video"
-            elif message.sticker:
-                content_type = "sticker"
-            else:
-                content_type = "other"
+    text = (message.text or message.caption) if message else None
 
     logger.info(
         "Incoming update: user_id=%s username=%r first_name=%r last_name=%r "
-        "chat_id=%s chat_type=%s content_type=%r text_len=%s",
-        user_id,
-        username,
-        first_name,
-        last_name,
-        chat_id,
-        chat_type,
-        content_type,
+        "chat_id=%s chat_type=%s content_type=%s text_len=%s",
+        user.id if user else None,
+        user.username if user else None,
+        user.first_name if user else None,
+        user.last_name if user else None,
+        chat.id if chat else None,
+        chat.type if chat else None,
+        effective_message_type(message) if message else None,
         len(text) if text is not None else None,
     )
     # Full message text only at DEBUG level: journals may be readable by
     # more people than the bot's allowlist.
     if text is not None:
         logger.debug("Incoming message text: %r", text)
-
-    # IMPORTANT: do not reply from here; this is logging-only
-    return
 
 
 async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1854,6 +1788,8 @@ def main() -> None:
     application = (
         ApplicationBuilder()
         .token(BOT_TOKEN)
+        # One slow search/conversion/upload must not block other users.
+        .concurrent_updates(True)
         .post_init(post_init)
         .post_shutdown(post_shutdown)
         .build()
@@ -1899,7 +1835,7 @@ def main() -> None:
     application.add_handler(
         CallbackQueryHandler(
             show_all_results_callback,
-            pattern="^show_all_results$",
+            pattern="^show_all_results",
             block=False,
         )
     )
@@ -1910,12 +1846,10 @@ def main() -> None:
         group=-1,
     )
 
+    # Any other command: show help. Must stay after the command handlers
+    # above: within a group only the first matching handler runs.
     application.add_handler(
-        MessageHandler(
-            filters.COMMAND & allowed_users_filter,
-            unknown_command,
-        ),
-        group=1,
+        MessageHandler(filters.COMMAND & allowed_users_filter, help_cmd)
     )
     application.add_handler(
         MessageHandler(

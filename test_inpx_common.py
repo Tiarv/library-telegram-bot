@@ -1,0 +1,146 @@
+"""Run with: python3 -m unittest"""
+import os
+import tempfile
+import unittest
+import zipfile
+from unittest import mock
+
+import inpx_common as ic
+
+
+def line(*fields):
+    return "\x04".join(fields) + "\r\n"
+
+
+# AUTHOR GENRE TITLE SERIES SERNO FILE SIZE LIBID DEL EXT DATE INSNO FOLDER LANG
+RECORD = line("Lem", "sf", "Solaris", "", "", "100", "1", "100", "0", "fb2",
+              "2020-01-01", "", "arch.zip", "ru")
+
+
+class ResolveContainerPath(unittest.TestCase):
+    """An INPX is third-party data: it must not lead outside the library."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = os.path.realpath(tmp.name)
+        # <tmp>/top/lib/catalog.inpx; allowed roots are lib/ and top/
+        self.lib = os.path.join(self.tmp, "top", "lib")
+        os.makedirs(os.path.join(self.lib, "sub"))
+        os.makedirs(os.path.join(self.tmp, "outside"))
+        self.inpx = os.path.join(self.lib, "catalog.inpx")
+        self.secret = self.touch("outside", "secret.zip")
+
+    def touch(self, *parts):
+        path = os.path.join(self.tmp, *parts)
+        open(path, "w").close()
+        return path
+
+    def test_finds_archives_inside_the_library(self):
+        beside = self.touch("top", "lib", "a.zip")
+        nested = self.touch("top", "lib", "sub", "b.zip")
+        in_parent = self.touch("top", "c.zip")
+        self.assertEqual(ic.resolve_container_path(self.inpx, "a.zip"), beside)
+        self.assertEqual(ic.resolve_container_path(self.inpx, "sub\\b.zip"), nested)
+        self.assertEqual(ic.resolve_container_path(self.inpx, "c.zip"), in_parent)
+
+    def test_refuses_paths_that_leave_the_library(self):
+        for relpath in (
+            "../../outside/secret.zip",
+            "sub/../../../outside/secret.zip",
+            self.secret,  # absolute path
+            "missing.zip",
+            "",
+        ):
+            with self.subTest(relpath=relpath):
+                self.assertIsNone(ic.resolve_container_path(self.inpx, relpath))
+
+    def test_refuses_symlinks_that_leave_the_library(self):
+        os.symlink(self.secret, os.path.join(self.lib, "link.zip"))
+        os.symlink(os.path.join(self.tmp, "outside"), os.path.join(self.lib, "dir"))
+        self.assertIsNone(ic.resolve_container_path(self.inpx, "link.zip"))
+        self.assertIsNone(ic.resolve_container_path(self.inpx, "dir/secret.zip"))
+
+
+class Records(unittest.TestCase):
+    def test_parse_normal_record(self):
+        rec = ic.parse_inpx_record(RECORD)
+        self.assertEqual(
+            (rec["author"], rec["title"], rec["lib_id"], rec["ext"]),
+            ("Lem", "Solaris", "100", "fb2"),
+        )
+        self.assertEqual(rec["inner_book_name"], "100.fb2")
+        self.assertEqual(rec["container_relpath"], "arch.zip")
+        self.assertEqual(len(rec["fields"]), 14)
+
+    def test_parse_rejects_unusable_lines(self):
+        self.assertIsNone(ic.parse_inpx_record("no separators here"))
+        self.assertIsNone(ic.parse_inpx_record(line("Lem", "sf", "Solaris")))
+        # no file name / no extension
+        self.assertIsNone(ic.parse_inpx_record(RECORD.replace("\x04100\x041\x04", "\x04\x041\x04", 1)))
+        self.assertIsNone(ic.parse_inpx_record(RECORD.replace("\x04fb2\x04", "\x04\x04")))
+
+    def test_extension_is_not_added_twice(self):
+        rec = ic.parse_inpx_record(RECORD.replace("\x04100\x041\x04", "\x04book.FB2\x041\x04", 1))
+        self.assertEqual(rec["inner_book_name"], "book.FB2")
+
+    def test_deleted_flag(self):
+        deleted = RECORD.replace("\x040\x04fb2", "\x041\x04fb2")
+        self.assertFalse(ic.is_deleted_record(RECORD, 8))
+        self.assertTrue(ic.is_deleted_record(deleted, 8))
+        self.assertFalse(ic.is_deleted_record(deleted, None))  # no DEL column
+        self.assertTrue(ic.is_deleted_record("no separators here", 8))
+
+
+class Text(unittest.TestCase):
+    def test_query_tokens(self):
+        self.assertEqual(
+            ic.tokenize_query("  Лем  SOLARIS -fb2 - "),
+            (["лем", "solaris", "-"], ["fb2"]),
+        )
+        self.assertEqual(ic.tokenize_query("-fb2"), ([], ["fb2"]))
+
+    def test_decode_utf8_then_cp1251(self):
+        self.assertEqual(ic.decode_inpx_bytes("Лем".encode("utf-8")), "Лем")
+        self.assertEqual(ic.decode_inpx_bytes("Лем".encode("cp1251")), "Лем")
+
+    def test_csv_formula_cells_are_neutralised(self):
+        self.assertEqual(ic.sanitize_csv_cell("=1+1"), "'=1+1")
+        self.assertEqual(ic.sanitize_csv_cell("Solaris"), "Solaris")
+
+
+class IterInpxLines(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.inpx = os.path.join(tmp.name, "lib.inpx")
+        with zipfile.ZipFile(self.inpx, "w") as zf:
+            zf.writestr("structure.info", "AUTHOR;GENRE;TITLE;")
+            zf.writestr("version.info", "20200101")
+            zf.writestr("a.inp", "one\r\n\r\nдва\r\n")  # utf-8, with a blank line
+            zf.writestr("b.inp", "три\r\n".encode("cp1251"))
+
+    def test_yields_decoded_record_lines_only(self):
+        self.assertEqual(
+            list(ic.iter_inpx_lines(self.inpx)),
+            [("a.inp", 1, "one\r\n"), ("a.inp", 3, "два\r\n"), ("b.inp", 1, "три\r\n")],
+        )
+
+    def test_unreadable_index_file_fails_or_is_skipped(self):
+        real_open = zipfile.ZipFile.open
+
+        def broken_a(zf, name, *args, **kwargs):
+            if name == "a.inp":
+                raise zipfile.BadZipFile("corrupt")
+            return real_open(zf, name, *args, **kwargs)
+
+        with mock.patch.object(zipfile.ZipFile, "open", broken_a):
+            with self.assertRaises(zipfile.BadZipFile):
+                list(ic.iter_inpx_lines(self.inpx))
+            with self.assertLogs(ic.logger, "WARNING"):
+                tolerant = list(ic.iter_inpx_lines(self.inpx, skip_unreadable=True))
+        self.assertEqual(tolerant, [("b.inp", 1, "три\r\n")])
+
+
+if __name__ == "__main__":
+    unittest.main()

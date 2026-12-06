@@ -11,7 +11,6 @@ from __future__ import annotations
 import hashlib
 import os
 import sys
-import zipfile
 
 import inpx_common
 
@@ -35,47 +34,33 @@ def check_duplicates() -> int:
             continue
 
         print(f"Scanning {inpx_path}...")
-        with zipfile.ZipFile(inpx_path, "r") as zf:
-            for inner_name in zf.namelist():
-                if (
-                    os.path.basename(inner_name)
-                    in inpx_common.INPX_METADATA_BASENAMES
-                ):
-                    continue
-                with zf.open(inner_name, "r") as f:
-                    for lineno, raw_line in enumerate(f, start=1):
-                        line = inpx_common.decode_inpx_bytes(raw_line)
-                        if not line.strip():
-                            continue
+        folder_index = inpx_common.find_field_index(
+            inpx_path, "FOLDER", inpx_common.DEFAULT_FOLDER_INDEX
+        )
+        for inner_name, lineno, line in inpx_common.iter_inpx_lines(inpx_path):
+            parsed = inpx_common.parse_inpx_record(line, folder_index, inner_name)
+            if not parsed:
+                continue
 
-                        parsed = inpx_common.parse_inpx_record(line)
-                        if not parsed:
-                            continue
+            # Digest of the full field list: identical duplicate
+            # detection to a tuple key, with ~10x less memory.
+            digest = hashlib.sha1(
+                "\x04".join(parsed["fields"]).encode("utf-8", errors="replace"),
+                usedforsecurity=False,
+            ).hexdigest()
+            where = (inpx_path, inner_name, lineno)
 
-                        # Digest of the full field list: identical duplicate
-                        # detection to a tuple key, with ~10x less memory.
-                        digest = hashlib.sha1(
-                            "\x04".join(parsed["fields"]).encode(
-                                "utf-8", errors="replace"
-                            ),
-                            usedforsecurity=False,
-                        ).hexdigest()
-                        where = (inpx_path, inner_name, lineno)
-
-                        if digest in seen:
-                            first_where = seen[digest]
-                            dup_count += 1
-                            print("DUPLICATE RECORD:")
-                            print(
-                                f"  First: {first_where[0]} -> "
-                                f"{first_where[1]} (line {first_where[2]})"
-                            )
-                            print(
-                                f"  Again: {where[0]} -> "
-                                f"{where[1]} (line {where[2]})"
-                            )
-                        else:
-                            seen[digest] = where
+            if digest in seen:
+                first_where = seen[digest]
+                dup_count += 1
+                print("DUPLICATE RECORD:")
+                print(
+                    f"  First: {first_where[0]} -> "
+                    f"{first_where[1]} (line {first_where[2]})"
+                )
+                print(f"  Again: {where[0]} -> {where[1]} (line {where[2]})")
+            else:
+                seen[digest] = where
 
     print(f"Total exact duplicate records: {dup_count}")
     return 0

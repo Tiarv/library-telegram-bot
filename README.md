@@ -41,7 +41,7 @@ $ python3 ./generate_catalog.py
 $ ^D
 # cp /home/library/library-telegram-bot.git/etc/systemd/system/* /etc/systemd/system/
 # systemctl daemon-reload
-# systemctl enable generate-catalog.timer
+# systemctl enable --now generate-catalog.timer
 # systemctl enable library.service
 # systemctl start library.service
 # systemctl status library.service

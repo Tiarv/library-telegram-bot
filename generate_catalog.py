@@ -89,7 +89,10 @@ def load_catalog_meta() -> Dict[str, Any] | None:
 
 
 def save_catalog_meta(meta: Dict[str, Any]) -> None:
-    """Write catalog metadata atomically (mkstemp + rename, mode 0640)."""
+    """
+    Write catalog metadata atomically (mkstemp + rename, mode 0640).
+    Raises on failure: the caller must not clean up old parts after that.
+    """
     os.makedirs(CACHE_DIR, mode=0o770, exist_ok=True)
     tmp_path = None
     try:
@@ -101,8 +104,6 @@ def save_catalog_meta(meta: Dict[str, Any]) -> None:
         os.chmod(tmp_path, 0o640)
         os.replace(tmp_path, CATALOG_META_PATH)
         tmp_path = None
-    except Exception as e:
-        logger.error("Failed to save catalog metadata: %s", e)
     finally:
         if tmp_path:
             try:
@@ -227,34 +228,10 @@ def discover_max_fields(inpx_files: List[str]) -> int:
         inpx_path = inpx_path.strip()
         if not inpx_path or not os.path.isfile(inpx_path):
             continue
-        try:
-            with zipfile.ZipFile(inpx_path, "r") as zf:
-                for inner_name in zf.namelist():
-                    if (
-                        os.path.basename(inner_name)
-                        in inpx_common.INPX_METADATA_BASENAMES
-                    ):
-                        continue
-                    try:
-                        with zf.open(inner_name, "r") as f:
-                            for raw_line in f:
-                                line = inpx_common.decode_inpx_bytes(raw_line)
-                                if not line.strip():
-                                    continue
-                                _, parts = inpx_common.split_record(line)
-                                if parts is None:
-                                    continue
-                                if len(parts) > max_fields:
-                                    max_fields = len(parts)
-                    except Exception:
-                        continue
-        except Exception as e:
-            logger.warning(
-                "Failed to open INPX file %s during discovery: %s",
-                inpx_path,
-                e,
-            )
-            continue
+        for _, _, line in inpx_common.iter_inpx_lines(inpx_path):
+            parts = inpx_common.split_record(line)
+            if parts is not None and len(parts) > max_fields:
+                max_fields = len(parts)
     return max_fields
 
 
@@ -351,12 +328,12 @@ def generate_catalog_parts(
                 part_zip_path,
                 rows_in_part,
             )
-        except Exception as e:
-            logger.error("Failed to create catalog zip for part %d: %s", part_index, e)
+        except BaseException:
             try:
                 os.remove(tmp_zip_path)
             except OSError:
                 pass
+            raise
         finally:
             try:
                 os.remove(tmp_csv_path)
@@ -380,75 +357,39 @@ def generate_catalog_parts(
             logger.info("Processing INPX: %s", inpx_path)
 
             # Skip deleted records exactly like the bot's search does.
-            del_index = inpx_common.find_del_index(inpx_path)
+            del_index = inpx_common.find_field_index(
+                inpx_path, "DEL", inpx_common.DEFAULT_DEL_INDEX
+            )
 
-            try:
-                with zipfile.ZipFile(inpx_path, "r") as zf:
-                    for inner_name in zf.namelist():
-                        if (
-                            os.path.basename(inner_name)
-                            in inpx_common.INPX_METADATA_BASENAMES
-                        ):
-                            continue
-                        try:
-                            with zf.open(inner_name, "r") as f:
-                                for raw_line in f:
-                                    line = inpx_common.decode_inpx_bytes(raw_line)
-                                    if not line.strip():
-                                        continue
+            # No try/except here on purpose: a read or write error must
+            # fail the whole run so the previous catalog is kept, instead
+            # of saving a catalog with silently missing rows.
+            for inner_name, _, line in inpx_common.iter_inpx_lines(inpx_path):
+                if inpx_common.is_deleted_record(line, del_index):
+                    continue
 
-                                    is_deleted, _ = inpx_common.check_deleted_and_maybe_parse(
-                                        inpx_path=inpx_path,
-                                        line=line,
-                                        line_stripped=line.strip(),
-                                        del_index=del_index,
-                                    )
-                                    if is_deleted:
-                                        continue
+                parts = inpx_common.split_record(line)
+                if parts is None:
+                    continue
 
-                                    _, parts = inpx_common.split_record(line)
-                                    if parts is None:
-                                        continue
+                # Neutralise spreadsheet formula injection
+                row_fields = [inpx_common.sanitize_csv_cell(p.strip()) for p in parts]
+                if len(row_fields) < max_fields:
+                    row_fields.extend([""] * (max_fields - len(row_fields)))
+                elif len(row_fields) > max_fields:
+                    row_fields = row_fields[:max_fields]
 
-                                    # Neutralise spreadsheet formula injection
-                                    row_fields = [
-                                        inpx_common.sanitize_csv_cell(p.strip())
-                                        for p in parts
-                                    ]
-                                    if len(row_fields) < max_fields:
-                                        row_fields.extend(
-                                            [""] * (max_fields - len(row_fields))
-                                        )
-                                    elif len(row_fields) > max_fields:
-                                        row_fields = row_fields[:max_fields]
+                meta = [inpx_path, inner_name]
+                writer.writerow(row_fields + meta)
+                rows_in_part += 1
+                total_records += 1
 
-                                    meta = [inpx_path, inner_name]
-                                    writer.writerow(row_fields + meta)
-                                    rows_in_part += 1
-                                    total_records += 1
-
-                                    if (
-                                        rows_in_part >= ROWS_PER_PART
-                                        or counting_writer.bytes_written
-                                        >= MAX_PART_UNCOMPRESSED_BYTES
-                                    ):
-                                        finalize_part()
-                                        start_new_part()
-                        except Exception as e:
-                            logger.warning(
-                                "Failed to read inner file %s in %s: %s",
-                                inner_name,
-                                inpx_path,
-                                e,
-                            )
-                            continue
-            except Exception as e:
-                logger.warning(
-                    "Failed to open INPX file %s during catalog generation: %s",
-                    inpx_path,
-                    e,
-                )
-                continue
+                if (
+                    rows_in_part >= ROWS_PER_PART
+                    or counting_writer.bytes_written >= MAX_PART_UNCOMPRESSED_BYTES
+                ):
+                    finalize_part()
+                    start_new_part()
 
         # Finalize last part if it has any rows
         if rows_in_part > 0 and csv_file:
@@ -502,19 +443,26 @@ def main() -> None:
         return
 
     logger.info("Catalog cache is missing or outdated; regenerating...")
+    old_parts = meta.get("parts") if meta else None
     generation_stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
-    part_paths = generate_catalog_parts(inpx_files, generation_stamp)
-    if not part_paths:
-        logger.error("Failed to generate any catalog parts.")
-        sys.exit(1)
+    try:
+        part_paths = generate_catalog_parts(inpx_files, generation_stamp)
+        if not part_paths:
+            logger.error("Failed to generate any catalog parts.")
+            sys.exit(1)
 
-    meta = {
-        "version": CATALOG_VERSION,
-        "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "inpx_files": sigs,
-        "parts": [os.path.basename(p) for p in part_paths],
-    }
-    save_catalog_meta(meta)
+        meta = {
+            "version": CATALOG_VERSION,
+            "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "inpx_files": sigs,
+            "parts": [os.path.basename(p) for p in part_paths],
+        }
+        save_catalog_meta(meta)
+    except BaseException:
+        # Failed run: remove only what it wrote, so the previous catalog
+        # stays complete and failed runs do not pile up on disk.
+        cleanup_old_parts(old_parts if isinstance(old_parts, list) else [])
+        raise
 
     # Only now, with the new catalog and metadata in place, remove parts
     # left over from previous generations (or failed runs).

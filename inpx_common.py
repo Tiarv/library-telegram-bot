@@ -23,7 +23,7 @@ logger = logging.getLogger(__name__)
 
 # INPX record separator. Only ^D (\x04) is used for book records;
 # structure.info internally uses ';' and is parsed separately.
-SEPARATORS = ("\x04",)
+SEPARATOR = "\x04"
 
 # Inner files that are INPX archive metadata, never book records.
 INPX_METADATA_BASENAMES = {"structure.info", "collection.info", "version.info"}
@@ -38,6 +38,15 @@ INPX_ENCODINGS = ("utf-8", "cp1251")
 MAX_EXTRACT_BYTES = 200 * 1024 * 1024
 
 _STREAM_COPY_CHUNK = 1024 * 1024
+
+# Field positions (0-based) assumed when an INPX has no structure.info.
+# DEL is field 9 in every known layout.
+DEFAULT_DEL_INDEX = 8
+# shortcut: keeps this bot's historical guess that FOLDER is field 13. In the
+# plain MyHomeLib default layout field 13 is LIBRATE, so a rated book in a
+# catalog without structure.info gets a wrong container; set this to None
+# if such catalogs are all you have without structure.info.
+DEFAULT_FOLDER_INDEX = 12
 
 
 class ExtractTooLargeError(Exception):
@@ -60,17 +69,41 @@ def decode_inpx_bytes(raw: bytes) -> str:
     return raw.decode("utf-8", errors="replace")
 
 
-def split_record(line: str):
+def iter_inpx_lines(inpx_path: str, skip_unreadable: bool = False):
+    """
+    Yield (inner_name, lineno, line) for every non-blank line of every
+    index file inside an INPX, decoded; archive metadata files are skipped.
+
+    Errors propagate, except that with skip_unreadable=True an index file
+    that cannot be read is logged and skipped (the rest is still yielded).
+    """
+    with zipfile.ZipFile(inpx_path, "r") as zf:
+        for inner_name in zf.namelist():
+            if os.path.basename(inner_name) in INPX_METADATA_BASENAMES:
+                continue
+            try:
+                with zf.open(inner_name, "r") as f:
+                    for lineno, raw_line in enumerate(f, start=1):
+                        line = decode_inpx_bytes(raw_line)
+                        if line.strip():
+                            yield inner_name, lineno, line
+            except Exception as e:
+                if not skip_unreadable:
+                    raise
+                logger.warning(
+                    "Failed to read inner file %s in %s: %s", inner_name, inpx_path, e
+                )
+
+
+def split_record(line: str) -> list[str] | None:
     """
     Split an INPX record line on the record separator.
-
-    Returns (sep, parts) or (None, None) if no separator is found.
+    Returns the fields, or None if the line has no separator.
     """
     line = line.rstrip("\r\n")
-    for sep in SEPARATORS:
-        if sep in line:
-            return sep, line.split(sep)
-    return None, None
+    if SEPARATOR not in line:
+        return None
+    return line.split(SEPARATOR)
 
 
 def tokenize_query(pattern: str) -> tuple[list[str], list[str]]:
@@ -91,16 +124,24 @@ def tokenize_query(pattern: str) -> tuple[list[str], list[str]]:
     return positive, negative
 
 
-def parse_inpx_record(line: str) -> dict | None:
+def parse_inpx_record(
+    line: str,
+    folder_index: int | None = DEFAULT_FOLDER_INDEX,
+    index_inner_name: str = "",
+) -> dict | None:
     """
-    Fixed schema (1-based field positions):
+    Fixed schema (1-based field positions, the same in every known layout):
 
       1: author(s)
       3: title
       6: filename (no ext)
       8: library id
       10: extension
-      13: container path
+
+    The container zip is the FOLDER field at `folder_index` (see
+    find_field_index). When there is no such field or it is empty, the
+    INPX convention applies: the container is named after the index file,
+    "<name>.inp" -> "<name>.zip".
 
     Returns dict with:
       {
@@ -114,12 +155,12 @@ def parse_inpx_record(line: str) -> dict | None:
       }
     or None on failure.
     """
-    _, parts = split_record(line)
+    parts = split_record(line)
     if parts is None:
         return None
 
-    # Need at least 13 fields (1-based -> index 12)
-    if len(parts) < 13:
+    # Need at least 10 fields (extension is field 10)
+    if len(parts) < 10:
         return None
 
     author = parts[0].strip()              # field 1
@@ -127,7 +168,14 @@ def parse_inpx_record(line: str) -> dict | None:
     filename = parts[5].strip()            # field 6
     lib_id = parts[7].strip()              # field 8
     ext = parts[9].strip()                 # field 10
-    container_relpath = parts[12].strip()  # field 13
+
+    container_relpath = ""
+    if folder_index is not None and len(parts) > folder_index:
+        container_relpath = parts[folder_index].strip()
+    if not container_relpath and index_inner_name:
+        container_relpath = (
+            os.path.splitext(os.path.basename(index_inner_name))[0] + ".zip"
+        )
 
     if not filename or not ext or not container_relpath:
         return None
@@ -230,16 +278,17 @@ def read_inpx_field_names(inpx_path: str) -> list[str] | None:
     return names
 
 
-def find_del_index(inpx_path: str) -> int | None:
+def find_field_index(inpx_path: str, field: str, default: int | None) -> int | None:
     """
-    Return the 0-based index of the DEL field declared in structure.info,
-    or None when there is no usable structure.info / DEL field.
+    Return the 0-based index of `field` (e.g. "DEL", "FOLDER") declared in
+    structure.info. Without a usable structure.info return `default`;
+    with one that does not declare the field return None.
     """
     names = read_inpx_field_names(inpx_path)
     if not names:
-        return None
+        return default
     for i, name in enumerate(names):
-        if name.strip().upper() == "DEL":
+        if name.strip().upper() == field:
             return i
     return None
 
@@ -293,74 +342,19 @@ def _read_inpx_field_names_uncached(inpx_path: str) -> list[str] | None:
 
 # --- deleted-record handling ---
 
-def check_deleted_and_maybe_parse(
-    inpx_path: str,
-    line: str,
-    line_stripped: str,
-    del_index: int | None,
-) -> tuple[bool, dict | None]:
+def is_deleted_record(line: str, del_index: int | None) -> bool:
     """
-    Deletion logic for a single INPX record line.
-
-    Returns (is_deleted, parsed_record_or_none).
-
-    - If del_index is not None:
-        * Interpret parts[del_index] == "1" as a logical delete and skip.
-    - If del_index is None (no structure.info / no DEL field):
-        * Heuristic:
-            1) Check field #9 (1-based; index 8). If it's "1":
-                 - parse record, resolve container path, and if the book
-                   file cannot be resolved -> treat as deleted.
-            2) Otherwise, check the last field. If it's "1":
-                 - same existence check.
-        * We only skip if the flag is "1" AND the underlying file cannot
-          be resolved. If the file exists, we keep the record.
+    True if the record's DEL field (see find_field_index) is "1".
+    A line without a record separator is unusable and counts as deleted.
     """
-    # We always need to be able to split the line into fields
-    _, parts = split_record(line_stripped)
+    parts = split_record(line)
     if parts is None:
-        # Malformed line -> behave like "unusable record"
-        return True, None
-
-    # --- Case 1: proper DEL field from structure.info ---
-    if del_index is not None:
-        if len(parts) > del_index and parts[del_index].strip() == "1":
-            # Catalog explicitly says this record is deleted
-            return True, None
-        # Not marked as deleted
-        return False, None
-
-    # --- Case 2: no structure.info / no DEL field: heuristic ---
-    candidate_idx: int | None = None
-
-    # 1-based field 9 -> index 8
-    CANDIDATE_9TH = 8
-    if len(parts) > CANDIDATE_9TH and parts[CANDIDATE_9TH].strip() == "1":
-        candidate_idx = CANDIDATE_9TH
-    else:
-        # If 9th is not "1" (or doesn't exist), try last field
-        last_idx = len(parts) - 1
-        if last_idx >= 0 and parts[last_idx].strip() == "1":
-            candidate_idx = last_idx
-
-    if candidate_idx is None:
-        # No candidate DEL bit we recognize -> keep record
-        return False, None
-
-    # We saw a "1" in a candidate DEL field - verify by checking book file existence
-    parsed = parse_inpx_record(line)
-    if not parsed:
-        # Malformed record with DEL-like flag -> treat as deleted
-        return True, None
-
-    container_abs = resolve_container_path(inpx_path, parsed["container_relpath"])
-
-    if not container_abs:
-        # Flag is 1 and book file cannot be found -> treat as deleted
-        return True, None
-
-    # File exists, so ignore the flag; reuse parsed
-    return False, parsed
+        return True
+    return (
+        del_index is not None
+        and len(parts) > del_index
+        and parts[del_index].strip() == "1"
+    )
 
 
 # --- container member helpers ---
@@ -381,7 +375,7 @@ def locate_book_member(cf: zipfile.ZipFile, inner_book_name: str) -> str | None:
     return None
 
 
-def copy_member_stream(src, dst=None, cap: int = MAX_EXTRACT_BYTES) -> int:
+def copy_member_stream(src, dst, cap: int = MAX_EXTRACT_BYTES) -> int:
     """
     Stream-copy a zip member (in chunks), counting bytes; enforce a size
     cap. Never loads the whole member into memory.
@@ -397,8 +391,7 @@ def copy_member_stream(src, dst=None, cap: int = MAX_EXTRACT_BYTES) -> int:
         total += len(chunk)
         if total > cap:
             raise ExtractTooLargeError(f"member exceeds {cap} bytes")
-        if dst is not None:
-            dst.write(chunk)
+        dst.write(chunk)
 
 
 # --- CSV safety ---
