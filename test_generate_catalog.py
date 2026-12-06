@@ -120,6 +120,18 @@ class Generator(unittest.TestCase):
         for name in self.meta()["parts"]:
             self.assertTrue(os.path.isfile(os.path.join(self.cache, name)))
 
+    def test_stray_meta_temp_from_a_killed_run_is_removed(self):
+        # A run hard-killed between mkstemp and os.replace leaves a
+        # .catalog_meta.*.tmp that nothing else would ever remove.
+        self.write_inpx("a.inp", record("Solaris"))
+        gc.main()
+        stray = os.path.join(self.cache, ".catalog_meta.killed.tmp")
+        with open(stray, "w") as f:
+            f.write("{}")
+        self.write_inpx("b.inp", record("Eden"), mode="a")  # force regeneration
+        gc.main()
+        self.assertFalse(os.path.exists(stray))
+
     def test_catalog_is_split_and_skips_deleted_records(self):
         self.write_inpx(
             "a.inp",

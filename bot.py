@@ -39,6 +39,8 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 ALLOWED_USER_IDS: set[int] = set()
 INPX_FILES: list[str] = []
 BOT_TOKEN: str | None = None
+# Set in post_init before the first update is handled: a bot always has
+# a username, so the result list may deep-link unconditionally.
 BOT_USERNAME: str | None = None
 
 # Cache of last search results per (chat_id, user_id)
@@ -767,34 +769,25 @@ async def send_matches_list(
         base_plain = f"{author} — {title}"
         ext_disp = ext if len(ext) <= 24 else ext[:23] + "…"
 
-        if BOT_USERNAME:
-            # Deep-link for /info
-            info_deeplink = f"https://t.me/{BOT_USERNAME}?start=info_{search_id}_{idx}"
-            index_html = f'<a href="{html.escape(info_deeplink)}">{idx})</a>'
+        # Deep-link for /info
+        info_deeplink = f"https://t.me/{BOT_USERNAME}?start=info_{search_id}_{idx}"
+        index_html = f'<a href="{html.escape(info_deeplink)}">{idx})</a>'
 
-            # Deep-link for /get on the extension, if we know it
-            if ext != "<?>":
-                get_deeplink = f"https://t.me/{BOT_USERNAME}?start=get_{search_id}_{idx}"
-                ext_html = (
-                    f'[<a href="{html.escape(get_deeplink)}">'
-                    f"{html.escape(ext_disp)}</a>]"
-                )
-            else:
-                ext_html = f"[{html.escape(ext_disp)}]"
-
-            fixed_len = len(index_html) + len(ext_html) + 2
-            base_html = html.escape(
-                _fit_escaped(base_plain, line_budget - fixed_len)
+        # Deep-link for /get on the extension, if we know it
+        if ext != "<?>":
+            get_deeplink = f"https://t.me/{BOT_USERNAME}?start=get_{search_id}_{idx}"
+            ext_html = (
+                f'[<a href="{html.escape(get_deeplink)}">'
+                f"{html.escape(ext_disp)}</a>]"
             )
-            line_html = f"{index_html} {base_html} {ext_html}"
         else:
-            # Fallback: no username – plain text only
             ext_html = f"[{html.escape(ext_disp)}]"
-            fixed_len = len(str(idx)) + 2 + len(ext_html) + 2
-            base_html = html.escape(
-                _fit_escaped(base_plain, line_budget - fixed_len)
-            )
-            line_html = f"{idx}) {base_html} {ext_html}"
+
+        fixed_len = len(index_html) + len(ext_html) + 2
+        base_html = html.escape(
+            _fit_escaped(base_plain, line_budget - fixed_len)
+        )
+        line_html = f"{index_html} {base_html} {ext_html}"
 
         lines.append(line_html)
 
@@ -1166,14 +1159,17 @@ async def pickfmt(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             return
 
         try:
+            # PTB reads file objects on the event loop; read in a worker
+            # thread so a big book does not freeze every other user.
             with open(tmp_book_path, "rb") as f:
-                await message.reply_document(
-                    document=f,
-                    filename=send_name or os.path.basename(tmp_book_path),
-                    caption=build_safe_caption(
-                        "found (original file)", match
-                    ),
-                )
+                data = await asyncio.to_thread(f.read)
+            await message.reply_document(
+                document=data,
+                filename=send_name or os.path.basename(tmp_book_path),
+                caption=build_safe_caption(
+                    "found (original file)", match
+                ),
+            )
         except Exception as e:
             logger.error(
                 "Failed to send original book file %s (pickfmt): %s",
@@ -1217,13 +1213,14 @@ async def pickfmt(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             await message.reply_text(_too_big_text(size))
             return
         with open(tmp_out_path, "rb") as f:
-            await message.reply_document(
-                document=f,
-                filename=send_name or os.path.basename(tmp_out_path),
-                caption=build_safe_caption(
-                    f"найдено (конвертировано в {target_format.upper()})", match
-                ),
-            )
+            data = await asyncio.to_thread(f.read)
+        await message.reply_document(
+            document=data,
+            filename=send_name or os.path.basename(tmp_out_path),
+            caption=build_safe_caption(
+                f"найдено (конвертировано в {target_format.upper()})", match
+            ),
+        )
     except Exception as e:
         logger.error(
             "Failed to send converted file %s (pickfmt, %s): %s",
@@ -1536,12 +1533,15 @@ async def export_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
                 f"Size: {format_mb(size)}"
             )
 
-            async def send_part() -> None:
-                f.seek(0)  # a failed upload leaves the file at its end
-                await message.reply_document(document=f, filename=name, caption=caption)
-
             try:
-                await _send_with_one_retry(send_part)
+                # Read off the event loop like pickfmt does; the retry
+                # below then re-sends the same bytes.
+                data = await asyncio.to_thread(f.read)
+                await _send_with_one_retry(
+                    lambda: message.reply_document(
+                        document=data, filename=name, caption=caption
+                    )
+                )
             except Exception as e:
                 logger.error("Failed to send catalog part %s: %s", name, e)
                 await message.reply_text(

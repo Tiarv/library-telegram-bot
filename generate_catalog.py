@@ -121,7 +121,7 @@ def catalog_cache_is_valid(
 
 def cleanup_old_parts(current_parts: List[str]) -> None:
     """
-    Remove catalog parts (and stray temp zips) that do not belong to the
+    Remove catalog parts (and stray temp files) that do not belong to the
     current generation. Called only after the new metadata is in place.
     """
     try:
@@ -131,7 +131,11 @@ def cleanup_old_parts(current_parts: List[str]) -> None:
     keep = set(current_parts)
     for name in existing:
         is_part = inpx_common.is_catalog_part_name(name)
-        is_tmp = name.startswith(".catalog-part") and name.endswith(".zip.tmp")
+        # .catalog_meta.*.tmp: a run hard-killed between mkstemp and
+        # os.replace; nothing else would ever remove it.
+        is_tmp = (name.startswith(".catalog-part") and name.endswith(".zip.tmp")) or (
+            name.startswith(".catalog_meta.") and name.endswith(".tmp")
+        )
         if (is_part and name not in keep) or is_tmp:
             try:
                 os.remove(os.path.join(CACHE_DIR, name))

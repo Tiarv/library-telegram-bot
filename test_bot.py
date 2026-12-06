@@ -179,7 +179,7 @@ class Dump(unittest.IsolatedAsyncioTestCase):
             sent = []
 
             async def reply_document(document, filename, caption):
-                sent.append(document.read().decode())
+                sent.append(document.decode())
                 for name in os.listdir(cache):  # the daily job cleans up
                     os.remove(os.path.join(cache, name))
 
@@ -230,7 +230,7 @@ class DumpRetry(unittest.IsolatedAsyncioTestCase):
             attempts = []
 
             async def reply_document(document, filename, caption):
-                attempts.append(document.read().decode())
+                attempts.append(document.decode())
                 if len(attempts) == 1:
                     raise error
 
@@ -409,6 +409,36 @@ class TooBig(unittest.IsolatedAsyncioTestCase):
         ):
             await bot.pickfmt(update, SimpleNamespace(args=["1"]))
         self.assertIn("80.00 MB", update.effective_message.reply_text.await_args[0][0])
+
+
+class SendOriginalBook(unittest.IsolatedAsyncioTestCase):
+    async def test_book_is_uploaded_as_bytes_read_off_the_event_loop(self):
+        bot.MATCH_CACHE[(1, 1)] = (
+            [{"ext": "fb2", "inner_book_name": "100.fb2"}],
+            False,
+            "aaaaaaaa",
+        )
+        self.addCleanup(bot.MATCH_CACHE.clear)
+        with tempfile.TemporaryDirectory() as tmp:
+            book = os.path.join(tmp, "100.fb2")
+            with open(book, "wb") as f:
+                f.write(b"hello book!")
+            sent = {}
+
+            async def reply_document(document, filename, caption):
+                sent["document"], sent["filename"] = document, filename
+
+            update = fake_update("/get 1")
+            update.effective_message.reply_document = reply_document
+            with mock.patch.object(
+                bot, "extract_book_for_match", return_value=(book, "100.fb2")
+            ):
+                await bot.pickfmt(update, SimpleNamespace(args=["1"]))
+
+        # bytes, not a file object: PTB would read the latter on the
+        # event loop, freezing every user for the whole disk read
+        self.assertEqual(sent["document"], b"hello book!")
+        self.assertEqual(sent["filename"], "100.fb2")
 
 
 class Access(unittest.IsolatedAsyncioTestCase):
