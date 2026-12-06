@@ -329,6 +329,12 @@ class Search(unittest.TestCase):
         self.assertEqual(len(matches), 2)
         self.assertTrue(truncated)  # a third record exists past the limit
 
+    def test_catalog_missing_at_scan_time_is_reported_as_failed(self):
+        # It was present at check_inpx's availability check, gone by the
+        # scan: the results are incomplete and must not look complete.
+        matches, truncated, failed = bot.search_in_inpx_records("lem")
+        self.assertEqual((matches, truncated, failed), ([], False, ["lib.inpx"]))
+
     def test_catalog_that_breaks_mid_scan_is_reported(self):
         self.write_inpx({"a.inp": record("Solaris One"), "b.inp": record("Solaris Two")})
         real_open = zipfile.ZipFile.open
@@ -358,6 +364,37 @@ class PartialSearchWarning(unittest.IsolatedAsyncioTestCase):
         replies = [c.args[0] for c in update.effective_message.reply_text.await_args_list]
         self.assertTrue(any("неполными" in r and "lib.inpx" in r for r in replies))
         self.assertEqual(replies[-1], "не найдено")
+
+    async def test_catalog_missing_upfront_is_not_warned_about_twice(self):
+        # The availability check already named it; the mid-scan warning
+        # is for catalogs that vanish or break during the search itself.
+        with tempfile.TemporaryDirectory() as tmp:
+            update = fake_update("lem")
+            with mock.patch.object(
+                bot, "INPX_FILES", [_tiny_inpx(os.path.join(tmp, "lib.inpx")),
+                                    "/nonexistent/other.inpx"]
+            ), mock.patch.object(
+                bot, "search_in_inpx_records", return_value=([], False, ["other.inpx"])
+            ):
+                await bot.check_inpx(update, SimpleNamespace(args=None))
+        replies = [c.args[0] for c in update.effective_message.reply_text.await_args_list]
+        self.assertTrue(any("недоступна" in r for r in replies))
+        self.assertFalse(any("неполными" in r for r in replies))
+
+
+class ShowAllFlag(unittest.IsolatedAsyncioTestCase):
+    async def test_flag_anywhere_is_stripped_from_the_query(self):
+        # Only as the last word, "--all" used to become a NOT-token of
+        # the search itself.
+        with tempfile.TemporaryDirectory() as tmp:
+            update = fake_update("/find --all lem")
+            with mock.patch.object(
+                bot, "INPX_FILES", [_tiny_inpx(os.path.join(tmp, "lib.inpx"))]
+            ), mock.patch.object(
+                bot, "search_in_inpx_records", return_value=([], False, [])
+            ) as search:
+                await bot.check_inpx(update, SimpleNamespace(args=["--all", "lem"]))
+        search.assert_called_once_with("lem", bot.MAX_MATCH_COLLECT)
 
 
 class TooBig(unittest.IsolatedAsyncioTestCase):
@@ -666,6 +703,16 @@ class LongText(unittest.IsolatedAsyncioTestCase):
             [call.args[0] for call in sleep.await_args_list],
             [bot.SEND_RETRY_DELAY_SECONDS],
         )
+
+    async def test_permanently_failed_chunk_is_announced_to_the_user(self):
+        message = SimpleNamespace(
+            reply_text=mock.AsyncMock(side_effect=[TimedOut(), TimedOut(), None])
+        )
+        with mock.patch.object(bot.asyncio, "sleep", mock.AsyncMock()):
+            with self.assertRaises(TimedOut):
+                await bot.send_long_text(message, "поле: значение\n" * 900)
+        texts = [call.args[0] for call in message.reply_text.await_args_list]
+        self.assertIn("оборван", texts[-1])
 
 
 class DisplayCap(unittest.IsolatedAsyncioTestCase):

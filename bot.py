@@ -299,8 +299,8 @@ def search_in_inpx_records(pattern: str, max_collect: int = 100):
 
     Returns (matches, truncated, failed); truncated is True only when the
     catalogs hold more than max_collect matching records, and failed
-    names the catalogs that could not be read to the end (their results
-    may be incomplete).
+    names the catalogs that could not be read to the end or went missing
+    at scan time (their results may be incomplete).
     """
     matches: list[dict] = []
     failed: list[str] = []
@@ -313,8 +313,10 @@ def search_in_inpx_records(pattern: str, max_collect: int = 100):
 
     for inpx_path in INPX_FILES:
         if not os.path.isfile(inpx_path):
-            # check_inpx has already warned about it (_missing_catalogs).
+            # Present when check_inpx checked availability, gone now: the
+            # results are incomplete without it, like a broken read.
             logger.warning("INPX file not found: %s", inpx_path)
+            failed.append(os.path.basename(inpx_path))
             continue
 
         # One structure.info read per catalog covers both indexes.
@@ -711,24 +713,34 @@ async def send_long_text(message, text: str) -> None:
 
     Sends go through _send_with_one_retry like every other listing, so a
     flood pause or a network blip does not cut /info and /compare output
-    silently.
+    silently. A chunk that still fails after its retry is announced to
+    the user before the error propagates (like _send_html_chunk does).
     """
     limit = TELEGRAM_MAX_MESSAGE_LEN
-    if len(text) <= limit:
-        await _send_with_one_retry(lambda: message.reply_text(text))
-        return
+    try:
+        if len(text) <= limit:
+            await _send_with_one_retry(lambda: message.reply_text(text))
+            return
 
-    rest_limit = max(100, limit - len(CONTINUATION_PREFIX))
-    pos = 0
-    first = True
-    while pos < len(text):
-        take = limit if first else rest_limit
-        payload = text[pos : pos + take]
-        if not first:
-            payload = CONTINUATION_PREFIX + payload
-        await _send_with_one_retry(lambda: message.reply_text(payload))
-        pos += take
-        first = False
+        rest_limit = max(100, limit - len(CONTINUATION_PREFIX))
+        pos = 0
+        first = True
+        while pos < len(text):
+            take = limit if first else rest_limit
+            payload = text[pos : pos + take]
+            if not first:
+                payload = CONTINUATION_PREFIX + payload
+            await _send_with_one_retry(lambda: message.reply_text(payload))
+            pos += take
+            first = False
+    except TelegramError:
+        try:
+            await message.reply_text(
+                "Вывод оборван из-за ошибки связи. Повторите запрос."
+            )
+        except TelegramError:
+            pass
+        raise
 
 
 async def send_matches_list(
@@ -900,10 +912,11 @@ async def check_inpx(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         )
         return
 
-    show_all = False
-    if args and args[-1].lower() in ("--all", "+all"):
-        show_all = True
-        args = args[:-1]
+    # The flag works anywhere in the query: only as the last word it used
+    # to silently become a NOT-token of the search itself.
+    show_all = any(a.lower() in ("--all", "+all") for a in args)
+    if show_all:
+        args = [a for a in args if a.lower() not in ("--all", "+all")]
 
     if not args:
         await message.reply_text("Использование: /find <ключевые слова>")
@@ -949,8 +962,11 @@ async def check_inpx(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         MAX_MATCH_COLLECT,
     )
 
-    # A catalog that broke during the scan (e.g. overwritten in place)
-    # must not make a partial result look complete.
+    # A catalog that broke during the scan (e.g. overwritten in place) or
+    # vanished after the availability check must not make a partial result
+    # look complete. The availability check above already named the files
+    # in `missing`; they are not reported twice.
+    failed = [name for name in failed if name not in missing]
     if failed:
         await message.reply_text(
             f"⚠️ Не удалось дочитать каталог ({', '.join(failed)}): "

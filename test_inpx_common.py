@@ -154,6 +154,15 @@ class BotConf(unittest.TestCase):
             )
 
             with open(conf, "w") as f:
+                # '%' is a legal path character; the default interpolation
+                # used to crash the whole program on it.
+                f.write("[bot]\ninpx_files = /data/100%books/lib.inpx\n")
+            self.assertEqual(
+                ic.load_inpx_files_from_bot_conf(conf),
+                ["/data/100%books/lib.inpx"],
+            )
+
+            with open(conf, "w") as f:
                 f.write("[bot]\ninpx_files =\n")
             with self.assertRaises(ValueError):
                 ic.load_inpx_files_from_bot_conf(conf)

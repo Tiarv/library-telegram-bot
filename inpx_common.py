@@ -397,7 +397,9 @@ def read_bot_section(config_path) -> configparser.SectionProxy:
     """
     Return the [bot] section of bot.conf. Raises ValueError on any problem.
     """
-    cfg = configparser.ConfigParser()
+    # interpolation=None: '%' is a legal character in a file path, and the
+    # default interpolation would crash the whole program on it.
+    cfg = configparser.ConfigParser(interpolation=None)
     if not cfg.read(config_path):
         raise ValueError(
             f"Could not read config file: {config_path} "
