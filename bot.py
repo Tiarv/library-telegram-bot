@@ -309,6 +309,7 @@ def load_llm_config(cfg) -> llm_search.Config | None:
             timeout_seconds=llm.getfloat("timeout_seconds", fallback=180.0),
             reasoning_effort=llm.get("reasoning_effort", "").strip(),
             api=llm.get("api", "chat").strip().lower(),
+            web_search=llm.getboolean("web_search", fallback=False),
             prices=_parse_prices(llm.get("prices", "")),
         )
     except ValueError as e:
@@ -323,17 +324,23 @@ def load_llm_config(cfg) -> llm_search.Config | None:
         raise RuntimeError("timeout_seconds in [llm] section must be > 0")
     if config.api not in ("chat", "responses"):
         raise RuntimeError(f"api in [llm] section must be chat or responses (got {config.api!r})")
+    if config.web_search and config.api != "responses":
+        raise RuntimeError("web_search in [llm] section needs api = responses")
     return config
 
 
-def _parse_prices(raw: str) -> tuple[float, float, float] | None:
-    """'0.20, 0.02, 1.20': $ per 1M input, cached input and output tokens."""
+def _parse_prices(raw: str) -> tuple[float, ...] | None:
+    """'0.20, 0.02, 1.20[, 10]': $ per 1M input, cached input and output
+    tokens, and optionally per 1000 web searches."""
     if not raw.strip():
         return None
-    prices = [float(p) for p in raw.replace(",", " ").split()]
-    if len(prices) != 3 or any(p < 0 for p in prices):
-        raise ValueError("prices needs three numbers >= 0: input, cached input, output")
-    return prices[0], prices[1], prices[2]
+    prices = tuple(float(p) for p in raw.replace(",", " ").split())
+    if len(prices) not in (3, 4) or any(p < 0 for p in prices):
+        raise ValueError(
+            "prices needs three or four numbers >= 0: input, cached input, output"
+            "[, per 1000 web searches]"
+        )
+    return prices
 
 
 def _read_inpx_field_names(inpx_path: str) -> list[str] | None:
@@ -1264,9 +1271,10 @@ async def run_ask(message, key: tuple[int, int] | None, request: str) -> None:
 
         used = result.usage
         logger.info(
-            "/ask done in %.1f s: %d model calls, %d input tokens (%d cached), "
-            "%d output tokens%s, %d records",
-            time.monotonic() - started, used.calls, used.input, used.cached, used.output,
+            "/ask done in %.1f s: %d model calls, %d web searches, %d input tokens "
+            "(%d cached), %d output tokens%s, %d records",
+            time.monotonic() - started, used.calls, used.web_searches, used.input,
+            used.cached, used.output,
             f", ~${used.cost(LLM_CONFIG.prices):.4f}" if LLM_CONFIG.prices else "",
             len(result.records) + result.dropped,
         )

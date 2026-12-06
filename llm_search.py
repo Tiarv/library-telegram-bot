@@ -21,7 +21,7 @@ import logging
 import socket
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
-from typing import Awaitable, Callable
+from typing import Awaitable, Callable, NamedTuple
 from urllib.parse import urljoin, urlsplit
 
 import httpx
@@ -82,6 +82,17 @@ picked these books; if nothing fitting was found, say so. Write it as plain \
 text without Markdown (no **, # or links in brackets): it is shown as is. \
 external may list \
 legally free copies only if you opened that exact URL with fetch_page.\
+"""
+
+# Added to the instructions when the endpoint's hosted web search is on.
+WEB_SEARCH_PROMPT = """
+
+You can also search the web (web_search). Use it to learn what a book is \
+about when you do not know it, to identify a book from a vague description, \
+and to find legally free copies (public domain, or released free by the \
+author or publisher). external may also list URLs from your web search \
+results. The catalog stays your only source of records: search it for \
+every book you find on the web.\
 """
 
 TOOLS = [
@@ -156,8 +167,11 @@ class Config:
     # completions only with reasoning_effort "none".
     reasoning_effort: str = ""
     api: str = "chat"  # or "responses" (OpenAI's /responses)
-    # $ per 1M tokens (input, cached input, output), for the cost in the log.
-    prices: tuple[float, float, float] | None = None
+    # OpenAI's hosted web search tool; needs api = "responses".
+    web_search: bool = False
+    # $ per 1M tokens (input, cached input, output) and optionally per 1000
+    # web searches, for the cost in the log.
+    prices: tuple[float, ...] | None = None
 
 
 @dataclass
@@ -166,17 +180,20 @@ class Usage:
     input: int = 0  # cached tokens included
     cached: int = 0
     output: int = 0  # reasoning tokens included
+    web_searches: int = 0  # billed per call, on top of tokens
 
-    def add(self, used: tuple[int, int, int]) -> None:
+    def add(self, turn: "Turn") -> None:
         self.calls += 1
-        self.input += used[0] or 0
-        self.cached += used[1] or 0
-        self.output += used[2] or 0
+        self.input += turn.used[0] or 0
+        self.cached += turn.used[1] or 0
+        self.output += turn.used[2] or 0
+        self.web_searches += len(turn.web_queries)
 
-    def cost(self, prices: tuple[float, float, float]) -> float:
-        p_input, p_cached, p_output = prices
+    def cost(self, prices: tuple[float, ...]) -> float:
+        p_input, p_cached, p_output = prices[:3]
+        per_1k_searches = prices[3] if len(prices) > 3 else 0.0
         return ((self.input - self.cached) * p_input + self.cached * p_cached
-                + self.output * p_output) / 1e6
+                + self.output * p_output) / 1e6 + self.web_searches * per_1k_searches / 1000
 
 
 @dataclass
@@ -333,8 +350,14 @@ async def _post(client: httpx.AsyncClient, cfg: Config, path: str, body: dict) -
     return data
 
 
-# A model turn: (text, [(call_id, tool name, JSON arguments)], (input, cached, output) tokens)
-Turn = tuple[str, list[tuple], tuple[int, int, int]]
+class Turn(NamedTuple):
+    """One model reply."""
+
+    text: str
+    calls: list[tuple]  # (call_id, tool name, JSON arguments)
+    used: tuple[int, int, int]  # input, cached input, output tokens
+    web_queries: tuple[str, ...] = ()  # one per hosted web search it ran
+    web_urls: tuple[str, ...] = ()  # pages those searches returned or cited
 
 
 class _ChatCompletions:
@@ -368,7 +391,7 @@ class _ChatCompletions:
         if calls:
             self.messages.append({"role": "assistant", "content": message.get("content"),
                                   "tool_calls": calls})
-        return message.get("content") or "", parsed, used
+        return Turn(message.get("content") or "", parsed, used)
 
     def tool_output(self, call_id, output: str) -> None:
         self.messages.append({"role": "tool", "tool_call_id": call_id, "content": output})
@@ -387,12 +410,16 @@ class _Responses:
         self.cfg = cfg
         self.previous: str | None = None
         self.input: list = [{"role": "user", "content": request}]
+        self.tools = self.TOOLS + ([{"type": "web_search"}] if cfg.web_search else [])
+        self.instructions = SYSTEM_PROMPT + (WEB_SEARCH_PROMPT if cfg.web_search else "")
 
     async def ask(self, client: httpx.AsyncClient, must_finish: bool) -> Turn:
         choice = {"type": "function", "name": "finish"} if must_finish else "auto"
         # instructions are not carried over by previous_response_id: send them every turn.
-        body = {"model": self.cfg.model, "instructions": SYSTEM_PROMPT, "input": self.input,
-                "tools": self.TOOLS, "tool_choice": choice}
+        body = {"model": self.cfg.model, "instructions": self.instructions, "input": self.input,
+                "tools": self.tools, "tool_choice": choice}
+        if self.cfg.web_search:
+            body["include"] = ["web_search_call.action.sources"]
         if self.previous:
             body["previous_response_id"] = self.previous
         if self.cfg.reasoning_effort:
@@ -400,13 +427,21 @@ class _Responses:
         data = await _post(client, self.cfg, "/responses", body)
         try:
             self.previous = data["id"]
-            calls, text = [], []
+            calls, text, queries, urls = [], [], [], []
             for item in data.get("output") or []:
                 if item.get("type") == "function_call":
                     calls.append((item.get("call_id"), item.get("name"), item.get("arguments")))
                 elif item.get("type") == "message":
-                    text += [c.get("text") or "" for c in item.get("content") or []
-                             if c.get("type") == "output_text"]
+                    for content in item.get("content") or []:
+                        if content.get("type") == "output_text":
+                            text.append(content.get("text") or "")
+                            urls += [a.get("url") for a in content.get("annotations") or []
+                                     if a.get("type") == "url_citation"]
+                elif item.get("type") == "web_search_call":
+                    action = item.get("action") or {}
+                    queries.append(action.get("query") or "")
+                    urls += [src.get("url") for src in action.get("sources") or []]
+                    urls.append(action.get("url"))  # an "open_page" action
             u = data.get("usage") or {}
             used = (u.get("input_tokens", 0),
                     (u.get("input_tokens_details") or {}).get("cached_tokens", 0),
@@ -414,7 +449,8 @@ class _Responses:
         except (KeyError, TypeError, AttributeError) as e:
             raise LLMError("непонятный ответ модели") from e
         self.input = []
-        return "".join(text), calls, used
+        urls = [u for u in urls if isinstance(u, str) and u.startswith(("http://", "https://"))]
+        return Turn("".join(text), calls, used, tuple(queries), tuple(urls))
 
     def tool_output(self, call_id, output: str) -> None:
         self.input.append({"type": "function_call_output", "call_id": call_id, "output": output})
@@ -438,7 +474,7 @@ async def run(
     # One id per book file, however many searches show it: otherwise the
     # same edition could be picked twice under two ids.
     id_of: dict[tuple, int] = {}
-    fetched: set[str] = set()  # URLs the model actually opened
+    fetched: set[str] = set()  # URLs the model opened or its web searches returned
 
     async def report(text: str) -> None:
         if progress:
@@ -492,11 +528,16 @@ async def run(
     tools = {"search_catalog": search_catalog, "fetch_page": open_page}
     for step in range(cfg.max_steps):
         # The last step must answer with what it has instead of searching on.
-        text, calls, used = await conversation.ask(client, must_finish=step == cfg.max_steps - 1)
-        usage.add(used)
-        if not calls:
-            return Result(text.strip(), usage=usage)
-        for call_id, name, arguments in calls:
+        turn = await conversation.ask(client, must_finish=step == cfg.max_steps - 1)
+        usage.add(turn)
+        for query in filter(None, turn.web_queries):
+            await report("🌐 Ищу в сети: " + query)
+        for url in turn.web_urls:
+            # Citations carry "utm_source=openai"; the model may quote either form.
+            fetched.update((url, url.replace("?utm_source=openai", "").replace("&utm_source=openai", "")))
+        if not turn.calls:
+            return Result(turn.text.strip(), usage=usage)
+        for call_id, name, arguments in turn.calls:
             try:
                 args = json.loads(arguments or "{}")
                 if not isinstance(args, dict):

@@ -43,13 +43,13 @@ class FakeWorld:
         status, headers, body = self.pages[str(request.url)]
         return httpx.Response(status, headers=headers, text=body)
 
-    async def run(self, request="как Солярис", cfg=CFG, search=lambda q: [SOLARIS]):
+    async def run(self, request="как Солярис", cfg=CFG, search=lambda q: [SOLARIS], progress=None):
         async def resolve(host):
             return ADDRESSES.get(host) or await real_resolve(host)
 
         with mock.patch.object(llm_search, "_resolve", resolve):
             async with httpx.AsyncClient(transport=httpx.MockTransport(self.handler)) as client:
-                return await llm_search.run(request, cfg, client, search)
+                return await llm_search.run(request, cfg, client, search, progress)
 
     def tool_outputs(self):
         return [m["content"] for m in self.llm_requests[-1]["messages"] if m["role"] == "tool"]
@@ -181,6 +181,34 @@ class UsageAndResponsesApi(unittest.IsolatedAsyncioTestCase):
         self.assertIn("1 | Лем,Станислав | Солярис", second["input"][0]["output"])
         self.assertEqual(second["tool_choice"], {"type": "function", "name": "finish"})
         self.assertEqual(second["instructions"], llm_search.SYSTEM_PROMPT)
+
+    async def test_web_search_results_become_allowed_links(self):
+        cfg = llm_search.Config(**{**CFG.__dict__, "api": "responses", "web_search": True})
+        searched = {"id": "r1", "output": [
+            {"type": "web_search_call", "action": {"type": "search", "query": "solaris free",
+                                                   "sources": [{"type": "url", "url": "https://a.test/free"}]}},
+            {"type": "function_call", "call_id": "c1", "name": "search_catalog",
+             "arguments": json.dumps({"queries": ["лем"]})}]}
+        finished = {"id": "r2", "output": [
+            {"type": "function_call", "call_id": "c2", "name": "finish", "arguments": json.dumps(
+                {"answer": "ok", "record_ids": [1], "external": [
+                    {"title": "Free", "url": "https://a.test/free"},
+                    {"title": "Invented", "url": "https://b.test/free"}]})}]}
+        world = FakeWorld([searched, finished])
+        steps = []
+
+        async def progress(text):
+            steps.append(text)
+
+        result = await world.run(cfg=cfg, progress=progress)
+        self.assertEqual(result.external, [("Free", "https://a.test/free")])
+        self.assertEqual(result.usage.web_searches, 1)
+        self.assertEqual(steps[0], "🌐 Ищу в сети: solaris free")
+        first = world.llm_requests[0]
+        self.assertIn({"type": "web_search"}, first["tools"])
+        self.assertEqual(first["include"], ["web_search_call.action.sources"])
+        self.assertTrue(first["instructions"].endswith(llm_search.WEB_SEARCH_PROMPT))
+        self.assertAlmostEqual(result.usage.cost((0, 0, 0, 10.0)), 0.01)  # $10 per 1000
 
     async def test_responses_api_plain_text_answer(self):
         cfg = llm_search.Config(**{**CFG.__dict__, "api": "responses"})

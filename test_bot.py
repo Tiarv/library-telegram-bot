@@ -1002,11 +1002,16 @@ class Ask(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(parse("[llm]\nmodel = m\n"))  # no key: /ask off
         self.assertEqual(parse("[llm]\napi_key = k\nmodel = m\n").base_url, "https://api.openai.com/v1")
         full = parse("[llm]\napi_key = k\nmodel = m\napi = Responses\nprices = 0.2, 0.02 1.2\n")
-        self.assertEqual((full.api, full.prices), ("responses", (0.2, 0.02, 1.2)))
+        self.assertEqual((full.api, full.prices, full.web_search), ("responses", (0.2, 0.02, 1.2), False))
+        searching = parse("[llm]\napi_key = k\nmodel = m\napi = responses\nweb_search = on\n"
+                          "prices = 0.2 0.02 1.2 10\n")
+        self.assertEqual((searching.web_search, searching.prices), (True, (0.2, 0.02, 1.2, 10.0)))
         for bad in ("api_key = k\n", "api_key = k\nmodel = m\nmax_steps = 0\n",
                     "api_key = k\nmodel = m\nbase_url = file:///x\n",
                     "api_key = k\nmodel = m\napi = soap\n",
                     "api_key = k\nmodel = m\nprices = 1, 2\n",
+                    "api_key = k\nmodel = m\nprices = 1, 2, 3, 4, 5\n",
+                    "api_key = k\nmodel = m\nweb_search = on\n",  # needs api = responses
                     "api_key = k\nmodel = m\nprices = 1, -2, 3\n"):
             with self.assertRaises(RuntimeError, msg=bad):
                 parse("[llm]\n" + bad)

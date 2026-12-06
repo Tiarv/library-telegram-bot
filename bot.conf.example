@@ -34,6 +34,11 @@ search_results_message_delay_seconds = 2.0
 # chat (default): /chat/completions, which every compatible endpoint has.
 # responses: OpenAI's /responses, the only way OpenAI's gpt-6 models take tools.
 #api = chat
-# Optional: $ per 1M tokens (input, cached input, output) to log each
-# request's estimated cost next to its token counts. gpt-5.6-luna:
-#prices = 0.20, 0.02, 1.20
+# Let the model search the web (OpenAI's hosted web search, needs
+# api = responses): synopses of books it does not know, free copies.
+# Billed per search on top of tokens ($10 per 1000 calls at OpenAI).
+#web_search = on
+# Optional: $ per 1M tokens (input, cached input, output) and optionally
+# per 1000 web searches, to log each request's estimated cost next to its
+# token counts. gpt-5.6-luna with web search:
+#prices = 0.20, 0.02, 1.20, 10
