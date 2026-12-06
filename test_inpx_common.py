@@ -65,16 +65,14 @@ class ResolveContainerPath(unittest.TestCase):
         os.path.realpath("/etc") == "/etc" and os.path.isfile("/etc/hostname"),
         "needs a real /etc directory containing a file",
     )
-    def test_catalog_on_a_top_level_directory_cannot_reach_the_whole_disk(self):
-        # With the INPX in /etc, the parent "root" is "/" itself. The
-        # containment check must keep rejecting everything through it
-        # (it relies on no real path starting with "//"), or a catalog
-        # placed on a top-level directory could serve any readable zip
-        # on the disk.
-        with self.assertLogs(ic.logger, "WARNING"):
-            self.assertIsNone(
-                ic.resolve_container_path("/etc/lib.inpx", "etc/hostname")
-            )
+    def test_filesystem_root_is_only_a_root_when_the_catalog_is_there(self):
+        # INPX in /etc: its parent "/" is never searched, or a catalog
+        # on a top-level directory could serve any readable zip on disk.
+        self.assertIsNone(ic.resolve_container_path("/etc/lib.inpx", "etc/hostname"))
+        # INPX in "/" itself: the user made the whole disk the library.
+        self.assertEqual(
+            ic.resolve_container_path("/lib.inpx", "etc/hostname"), "/etc/hostname"
+        )
 
 
 class FieldIndex(unittest.TestCase):
@@ -148,9 +146,9 @@ class BotConf(unittest.TestCase):
                 f.write(
                     "[bot]\ninpx_files =\n"
                     '    "/a/one.inpx",\n'
-                    "    /b/two.inpx, '/c/three.inpx'\n"
+                    "    /b/two.inpx, '/c/three.inpx', /a/one.inpx\n"
                 )
-            self.assertEqual(
+            self.assertEqual(  # the repeated path is kept once
                 ic.load_inpx_files_from_bot_conf(conf),
                 ["/a/one.inpx", "/b/two.inpx", "/c/three.inpx"],
             )
@@ -190,7 +188,7 @@ class IterInpxLines(unittest.TestCase):
         self.assertEqual(ic.read_inpx_field_names(self.inpx), ["AUTHOR", "GENRE", "TITLE", ""])
         self.assertEqual(ic.find_field_index(self.inpx, "TITLE", None), 2)
 
-    def test_unreadable_index_file_fails_or_is_skipped(self):
+    def test_unreadable_index_file_fails_the_read(self):
         real_open = zipfile.ZipFile.open
 
         def broken_a(zf, name, *args, **kwargs):
@@ -201,9 +199,6 @@ class IterInpxLines(unittest.TestCase):
         with mock.patch.object(zipfile.ZipFile, "open", broken_a):
             with self.assertRaises(zipfile.BadZipFile):
                 list(ic.iter_inpx_lines(self.inpx))
-            with self.assertLogs(ic.logger, "WARNING"):
-                tolerant = list(ic.iter_inpx_lines(self.inpx, skip_unreadable=True))
-        self.assertEqual(tolerant, [("b.inp", 1, "три\r\n")])
 
 
 if __name__ == "__main__":

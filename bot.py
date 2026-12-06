@@ -9,6 +9,7 @@ import contextlib
 import zipfile
 import asyncio
 import tempfile
+import signal
 import subprocess
 import html
 
@@ -71,6 +72,14 @@ CONTINUATION_PREFIX = "…продолжение…\n\n"
 # rejected outright.
 TARGET_FORMAT_RE = re.compile(r"^[a-z0-9]{1,12}$")
 EBOOK_CONVERT_TIMEOUT_SECONDS = 300
+
+# Source formats ebook-convert may read. The extension comes from the
+# third-party INPX, and calibre picks its input plugin by extension: a
+# ".recipe" input is Python that calibre runs, and HTML input follows
+# links to local files. Anything not listed is only sent as is.
+CONVERTIBLE_INPUT_EXTS = frozenset(
+    "fb2 fbz epub mobi azw azw3 prc pdb lit djvu pdf rtf docx odt txt chm cbz cbr".split()
+)
 
 # Telegram bots cannot upload documents larger than 50 MB.
 TELEGRAM_DOC_LIMIT_BYTES = 50 * 1024 * 1024
@@ -288,19 +297,23 @@ def search_in_inpx_records(pattern: str, max_collect: int = 100):
     catalogs ever grow so far that this hurts, index the daily CSV
     cache written by generate_catalog.py instead.
 
-    Returns (matches, truncated); truncated is True only when the
-    catalogs hold more than max_collect matching records.
+    Returns (matches, truncated, failed); truncated is True only when the
+    catalogs hold more than max_collect matching records, and failed
+    names the catalogs that could not be read to the end (their results
+    may be incomplete).
     """
     matches: list[dict] = []
+    failed: list[str] = []
 
     positive_needles, negative_needles = inpx_common.tokenize_query(pattern)
 
     if not positive_needles:
         # Negative-only queries would match (nearly) the whole catalog.
-        return matches, False
+        return matches, False, failed
 
     for inpx_path in INPX_FILES:
         if not os.path.isfile(inpx_path):
+            # check_inpx has already warned about it (_missing_catalogs).
             logger.warning("INPX file not found: %s", inpx_path)
             continue
 
@@ -314,9 +327,7 @@ def search_in_inpx_records(pattern: str, max_collect: int = 100):
         )
 
         try:
-            for index_inner_name, _, line in inpx_common.iter_inpx_lines(
-                inpx_path, skip_unreadable=True
-            ):
+            for index_inner_name, _, line in inpx_common.iter_inpx_lines(inpx_path):
                 line_cf = line.casefold()
 
                 # AND filter: all positive needles must be present
@@ -340,7 +351,7 @@ def search_in_inpx_records(pattern: str, max_collect: int = 100):
                 # was cut; reaching the end without one means the search
                 # found exactly max_collect records and is complete.
                 if len(matches) >= max_collect:
-                    return matches, True
+                    return matches, True, failed
 
                 record = {
                     **parsed,
@@ -349,10 +360,10 @@ def search_in_inpx_records(pattern: str, max_collect: int = 100):
                 }
                 matches.append(record)
         except Exception as e:
-            logger.warning("Failed to open INPX file %s: %s", inpx_path, e)
-            continue
+            logger.warning("Failed to read INPX file %s: %s", inpx_path, e)
+            failed.append(os.path.basename(inpx_path))
 
-    return matches, False
+    return matches, False, failed
 
 
 def extract_and_convert_to_format(match: dict, target_format: str):
@@ -368,6 +379,12 @@ def extract_and_convert_to_format(match: dict, target_format: str):
     target_format = (target_format or "").strip().lstrip(".").lower()
     if not TARGET_FORMAT_RE.match(target_format):
         logger.warning("Rejecting invalid target format %r", target_format)
+        return None, None
+
+    # The same extension extract_book_for_match gives the temp file.
+    source_ext = os.path.splitext(match["inner_book_name"])[1].lstrip(".").lower()
+    if source_ext not in CONVERTIBLE_INPUT_EXTS:
+        logger.warning("Refusing to convert source format %r", source_ext)
         return None, None
 
     tmp_book_path, send_name = extract_book_for_match(match)
@@ -386,20 +403,28 @@ def extract_and_convert_to_format(match: dict, target_format: str):
         fd, tmp_out_path = tempfile.mkstemp(suffix=f".{target_format}")
         os.close(fd)
 
-        result = subprocess.run(
+        # Own process group: on timeout calibre's worker processes are
+        # killed with it, so CONVERT_LOCK really means one conversion.
+        with subprocess.Popen(
             ["ebook-convert", tmp_book_path, tmp_out_path],
-            stdout=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
             text=True,
-            timeout=EBOOK_CONVERT_TIMEOUT_SECONDS,
-        )
+            start_new_session=True,
+        ) as proc:
+            try:
+                _, stderr = proc.communicate(timeout=EBOOK_CONVERT_TIMEOUT_SECONDS)
+            except subprocess.TimeoutExpired:
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(proc.pid, signal.SIGKILL)
+                raise
 
-        if result.returncode != 0:
+        if proc.returncode != 0:
             logger.error(
                 "ebook-convert failed for %s -> %s: %s",
                 tmp_book_path,
                 tmp_out_path,
-                (result.stderr or "")[-2000:],
+                (stderr or "")[-2000:],
             )
             return None, None
 
@@ -918,11 +943,19 @@ async def check_inpx(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     )
     await message.reply_text(f"{partial}⌛ Ищу: {shown}\n")
 
-    matches, truncated = await asyncio.to_thread(
+    matches, truncated, failed = await asyncio.to_thread(
         search_in_inpx_records,
         pattern,
         MAX_MATCH_COLLECT,
     )
+
+    # A catalog that broke during the scan (e.g. overwritten in place)
+    # must not make a partial result look complete.
+    if failed:
+        await message.reply_text(
+            f"⚠️ Не удалось дочитать каталог ({', '.join(failed)}): "
+            "результаты могут быть неполными. Повторите поиск позже."
+        )
 
     if not matches:
         await message.reply_text("не найдено")
@@ -1389,10 +1422,10 @@ async def export_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     """
     /export, /catalog, /dump
 
-    Send all catalog part files from cache as separate documents.
-    Prefers the exact part list recorded by the last successful
-    generate_catalog.py run, so parts of two generations are never mixed
-    while regeneration is in progress.
+    Send all catalog part files from cache as separate documents: exactly
+    the part list recorded by the last successful generate_catalog.py
+    run, so parts of two generations are never mixed while regeneration
+    is in progress.
     """
     message = update.effective_message
     if message is None:
@@ -1413,14 +1446,15 @@ async def export_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         if inpx_common.is_catalog_part_name(name)
     )
 
-    # Prefer the exact part list from the last successful generation.
+    # Only the exact part list of the last successful generation: without
+    # it the cache may hold a half-built or mixed set of parts.
     parts = meta.get("parts")
     listed = [
         name
         for name in (parts if isinstance(parts, list) else [])
         if isinstance(name, str)
     ]
-    part_names = [name for name in listed if name in all_files] or all_files
+    part_names = [name for name in listed if name in all_files]
 
     if not part_names:
         await message.reply_text(

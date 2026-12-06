@@ -69,30 +69,21 @@ def decode_inpx_bytes(raw: bytes) -> str:
     return raw.decode("utf-8", errors="replace")
 
 
-def iter_inpx_lines(inpx_path: str, skip_unreadable: bool = False):
+def iter_inpx_lines(inpx_path: str):
     """
     Yield (inner_name, lineno, line) for every non-blank line of every
     index file inside an INPX, decoded; archive metadata files are skipped.
-
-    Errors propagate, except that with skip_unreadable=True an index file
-    that cannot be read is logged and skipped (the rest is still yielded).
+    Errors propagate: every caller must know when a catalog was cut short.
     """
     with zipfile.ZipFile(inpx_path, "r") as zf:
         for inner_name in zf.namelist():
             if os.path.basename(inner_name) in INPX_METADATA_BASENAMES:
                 continue
-            try:
-                with zf.open(inner_name, "r") as f:
-                    for lineno, raw_line in enumerate(f, start=1):
-                        line = decode_inpx_bytes(raw_line)
-                        if line.strip():
-                            yield inner_name, lineno, line
-            except Exception as e:
-                if not skip_unreadable:
-                    raise
-                logger.warning(
-                    "Failed to read inner file %s in %s: %s", inner_name, inpx_path, e
-                )
+            with zf.open(inner_name, "r") as f:
+                for lineno, raw_line in enumerate(f, start=1):
+                    line = decode_inpx_bytes(raw_line)
+                    if line.strip():
+                        yield inner_name, lineno, line
 
 
 def split_record(line: str) -> list[str] | None:
@@ -206,8 +197,9 @@ def resolve_container_path(inpx_path: str, relpath: str) -> str | None:
     """
     Resolve the container zip for a record, without leaving the library.
 
-    Tries <inpx_dir>/<relpath> and <parent_of_inpx_dir>/<relpath>, but
-    refuses absolute paths, '..' components and symlink escapes: INPX
+    Tries <inpx_dir>/<relpath> and <parent_of_inpx_dir>/<relpath> (the
+    parent only if it is not the filesystem root, which would open the
+    whole disk), but refuses '..' components and symlink escapes: INPX
     files are third-party data and must not be able to point the bot at
     arbitrary zips elsewhere on the filesystem.
 
@@ -229,10 +221,9 @@ def resolve_container_path(inpx_path: str, relpath: str) -> str | None:
         return None
     rel_clean = "/".join(parts)
 
-    roots: list[str] = []
-    for root in (inpx_dir, parent_dir):
-        if root and root not in roots:
-            roots.append(root)
+    roots = [inpx_dir]
+    if parent_dir != inpx_dir and parent_dir != os.path.dirname(parent_dir):
+        roots.append(parent_dir)
 
     for root in roots:
         candidate = os.path.join(root, rel_clean)
@@ -240,7 +231,8 @@ def resolve_container_path(inpx_path: str, relpath: str) -> str | None:
         real = os.path.realpath(candidate)
         # Defence in depth: even a symlinked path component must keep the
         # resolved file inside one of the allowed roots.
-        if real != real_root and not real.startswith(real_root + os.sep):
+        # join(..., "") adds a trailing separator, except to "/" itself.
+        if not real.startswith(os.path.join(real_root, "")):
             logger.warning(
                 "Container path %r escapes library root %s; rejected", relpath, root
             )
@@ -423,8 +415,8 @@ def load_inpx_files(section) -> list[str]:
     Accepts comma- and newline-separated entries with optional
     surrounding quotes, and expands '~'. No inline comment handling:
     a path containing '#' or ';' is kept verbatim (it simply will not
-    exist if it was meant as a comment). Raises ValueError if no file
-    is configured.
+    exist if it was meant as a comment). A path listed twice is kept
+    once. Raises ValueError if no file is configured.
     """
     files: list[str] = []
     for line in section.get("inpx_files", "").splitlines():
@@ -439,7 +431,7 @@ def load_inpx_files(section) -> list[str]:
             files.append(os.path.expanduser(part))
     if not files:
         raise ValueError("inpx_files is missing or empty in [bot] section")
-    return files
+    return list(dict.fromkeys(files))
 
 
 def load_inpx_files_from_bot_conf(config_path) -> list[str]:

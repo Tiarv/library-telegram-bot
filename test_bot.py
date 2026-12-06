@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 import tempfile
+import time
 import unittest
 import zipfile
 from types import SimpleNamespace
@@ -108,7 +109,7 @@ class LibraryGone(unittest.IsolatedAsyncioTestCase):
                 bot, "INPX_FILES", [_tiny_inpx(os.path.join(tmp, "lib.inpx")),
                                     "/nonexistent/lib.inpx"]
             ), mock.patch.object(
-                bot, "search_in_inpx_records", return_value=([], False)
+                bot, "search_in_inpx_records", return_value=([], False, [])
             ) as search:
                 await bot.check_inpx(update, SimpleNamespace(args=None))
         search.assert_called_once()
@@ -137,7 +138,7 @@ class LongQuery(unittest.IsolatedAsyncioTestCase):
             with mock.patch.object(
                 bot, "INPX_FILES", [_tiny_inpx(os.path.join(tmp, "lib.inpx"))]
             ), mock.patch.object(
-                bot, "search_in_inpx_records", return_value=([], False)
+                bot, "search_in_inpx_records", return_value=([], False, [])
             ) as search:
                 await bot.check_inpx(update, SimpleNamespace(args=None))
         search.assert_called_once()
@@ -145,13 +146,36 @@ class LongQuery(unittest.IsolatedAsyncioTestCase):
             self.assertLessEqual(len(call.args[0]), bot.TELEGRAM_MAX_MESSAGE_LEN)
 
 
+def write_meta(cache, parts):
+    with open(os.path.join(cache, "catalog_meta.json"), "w") as f:
+        json.dump({"parts": parts}, f)
+
+
 class Dump(unittest.IsolatedAsyncioTestCase):
+    async def test_parts_without_metadata_are_not_sent(self):
+        # e.g. the first generation is still being built: part01 exists,
+        # but nothing says the catalog is complete
+        with tempfile.TemporaryDirectory() as cache:
+            with open(os.path.join(cache, "catalog-part01-new.csv.zip"), "w") as f:
+                f.write("half")
+            update = fake_update("/dump")
+            update.effective_message.reply_document = mock.AsyncMock()
+            with mock.patch.multiple(
+                bot,
+                CACHE_DIR=cache,
+                CATALOG_META_PATH=os.path.join(cache, "catalog_meta.json"),
+            ):
+                await bot.export_cmd(update, None)
+        update.effective_message.reply_document.assert_not_awaited()
+        self.assertIn("недоступен", update.effective_message.reply_text.await_args[0][0])
+
     async def test_catalog_replaced_while_sending_is_still_sent_whole(self):
         with tempfile.TemporaryDirectory() as cache:
             names = ["catalog-part01-old.csv.zip", "catalog-part02-old.csv.zip"]
             for name in names:
                 with open(os.path.join(cache, name), "w") as f:
                     f.write(name)
+            write_meta(cache, names)
             sent = []
 
             async def reply_document(document, filename, caption):
@@ -174,8 +198,7 @@ class Dump(unittest.IsolatedAsyncioTestCase):
             names = ["catalog-part01-new.csv.zip", "catalog-part02-new.csv.zip"]
             with open(os.path.join(cache, names[0]), "w") as f:
                 f.write(names[0])  # part 2 was lost, e.g. to a cache cleanup
-            with open(os.path.join(cache, "catalog_meta.json"), "w") as f:
-                json.dump({"parts": names}, f)
+            write_meta(cache, names)
 
             update = fake_update("/dump")
             update.effective_message.reply_document = mock.AsyncMock()
@@ -203,6 +226,7 @@ class DumpRetry(unittest.IsolatedAsyncioTestCase):
             name = "catalog-part01-old.csv.zip"
             with open(os.path.join(cache, name), "w") as f:
                 f.write(name)
+            write_meta(cache, [name])
             attempts = []
 
             async def reply_document(document, filename, caption):
@@ -262,7 +286,7 @@ class Search(unittest.TestCase):
         self.write_inpx(
             {"fb2-000001-000200.inp": record("Solaris") + record("Solaris gone", deleted="1")}
         )
-        matches, _ = bot.search_in_inpx_records("solaris")
+        matches, _, _ = bot.search_in_inpx_records("solaris")
         self.assertEqual([m["title"] for m in matches], ["Solaris"])
         self.assertEqual(matches[0]["container_relpath"], "fb2-000001-000200.zip")
 
@@ -273,7 +297,7 @@ class Search(unittest.TestCase):
                 "a.inp": record("Solaris", folder="arch.zip"),
             }
         )
-        matches, _ = bot.search_in_inpx_records("solaris")
+        matches, _, _ = bot.search_in_inpx_records("solaris")
         self.assertEqual(matches[0]["container_relpath"], "arch.zip")
 
     def test_and_and_not_filters(self):
@@ -286,24 +310,54 @@ class Search(unittest.TestCase):
             }
         )
         # AND: every word must be present
-        matches, _ = bot.search_in_inpx_records("solaris one")
+        matches, _, _ = bot.search_in_inpx_records("solaris one")
         self.assertEqual([m["title"] for m in matches], ["Solaris One"])
 
         # NOT: '-epub' drops records containing the word
-        matches, _ = bot.search_in_inpx_records("solaris -epub")
+        matches, _, _ = bot.search_in_inpx_records("solaris -epub")
         self.assertEqual([m["title"] for m in matches], ["Solaris One", "Solaris Two"])
 
     def test_truncated_flag_only_when_more_matches_exist(self):
         self.write_inpx(
             {"a.inp": record("Solaris One") + record("Solaris Two") + record("Eden")}
         )
-        matches, truncated = bot.search_in_inpx_records("solaris", 2)
+        matches, truncated, _ = bot.search_in_inpx_records("solaris", 2)
         self.assertEqual([m["title"] for m in matches], ["Solaris One", "Solaris Two"])
         self.assertFalse(truncated)  # exactly max_collect: the list is complete
 
-        matches, truncated = bot.search_in_inpx_records("lem", 2)
+        matches, truncated, _ = bot.search_in_inpx_records("lem", 2)
         self.assertEqual(len(matches), 2)
         self.assertTrue(truncated)  # a third record exists past the limit
+
+    def test_catalog_that_breaks_mid_scan_is_reported(self):
+        self.write_inpx({"a.inp": record("Solaris One"), "b.inp": record("Solaris Two")})
+        real_open = zipfile.ZipFile.open
+
+        def broken_b(zf, name, *args, **kwargs):
+            if name == "b.inp":
+                raise zipfile.BadZipFile("overwritten in place")
+            return real_open(zf, name, *args, **kwargs)
+
+        with mock.patch.object(zipfile.ZipFile, "open", broken_b):
+            matches, truncated, failed = bot.search_in_inpx_records("solaris")
+        self.assertEqual([m["title"] for m in matches], ["Solaris One"])
+        self.assertFalse(truncated)
+        self.assertEqual(failed, ["lib.inpx"])
+
+
+class PartialSearchWarning(unittest.IsolatedAsyncioTestCase):
+    async def test_failed_catalog_is_announced_with_the_results(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            update = fake_update("lem")
+            with mock.patch.object(
+                bot, "INPX_FILES", [_tiny_inpx(os.path.join(tmp, "lib.inpx"))]
+            ), mock.patch.object(
+                bot, "search_in_inpx_records", return_value=([], False, ["lib.inpx"])
+            ):
+                await bot.check_inpx(update, SimpleNamespace(args=None))
+        replies = [c.args[0] for c in update.effective_message.reply_text.await_args_list]
+        self.assertTrue(any("неполными" in r and "lib.inpx" in r for r in replies))
+        self.assertEqual(replies[-1], "не найдено")
 
 
 class TooBig(unittest.IsolatedAsyncioTestCase):
@@ -443,35 +497,82 @@ class Convert(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
+    def fake_calibre(self, script):
+        """Put a shell script named ebook-convert first on PATH."""
+        bindir = os.path.join(self.dir.name, "bin")
+        os.makedirs(bindir, exist_ok=True)
+        path = os.path.join(bindir, "ebook-convert")
+        with open(path, "w") as f:
+            f.write("#!/bin/sh\n" + script + "\n")
+        os.chmod(path, 0o755)
+        patcher = mock.patch.dict(os.environ, {"PATH": bindir + os.pathsep + os.environ["PATH"]})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_success_returns_converted_file_and_cleans_the_original(self):
-        with mock.patch.object(
-            bot.subprocess, "run", return_value=SimpleNamespace(returncode=0, stderr="")
-        ) as run:
-            out_path, out_name = bot.extract_and_convert_to_format(self.match, "epub")
+        self.fake_calibre('cp "$1" "$2"')
+        out_path, out_name = bot.extract_and_convert_to_format(self.match, "epub")
         self.assertEqual(out_name, "100.epub")
-        cmd = run.call_args[0][0]
-        self.assertEqual(cmd[0], "ebook-convert")
-        self.assertEqual(cmd[2], out_path)
-        self.assertEqual(
-            run.call_args[1]["timeout"], bot.EBOOK_CONVERT_TIMEOUT_SECONDS
-        )
+        with open(out_path, "rb") as f:
+            self.assertEqual(f.read(), b"hello book!")
         # the extracted original is gone; only the converted file is left
         self.assertEqual(os.listdir(self.tmp), [os.path.basename(out_path)])
 
     def test_failures_leave_no_temp_files(self):
         cases = [
-            ("ebook-convert refuses", {"return_value": SimpleNamespace(returncode=1, stderr="")}),
-            ("ebook-convert times out", {"side_effect": subprocess.TimeoutExpired(cmd="ebook-convert", timeout=1)}),
-            ("calibre not installed", {"side_effect": FileNotFoundError()}),
+            ("ebook-convert refuses", "exit 1"),
+            ("ebook-convert times out", "sleep 5"),
         ]
-        for label, run_kwargs in cases:
+        for label, script in cases:
             with self.subTest(case=label):
-                with mock.patch.object(bot.subprocess, "run", **run_kwargs):
+                self.fake_calibre(script)
+                with mock.patch.object(bot, "EBOOK_CONVERT_TIMEOUT_SECONDS", 0.3):
                     self.assertEqual(
                         bot.extract_and_convert_to_format(self.match, "epub"),
                         (None, None),
                     )
                 self.assertEqual(os.listdir(self.tmp), [])
+        with self.subTest(case="calibre not installed"):
+            with mock.patch.dict(os.environ, {"PATH": self.dir.name}):
+                self.assertEqual(
+                    bot.extract_and_convert_to_format(self.match, "epub"),
+                    (None, None),
+                )
+            self.assertEqual(os.listdir(self.tmp), [])
+
+    def test_timeout_also_kills_calibre_worker_processes(self):
+        pidfile = os.path.join(self.dir.name, "worker.pid")
+        # a worker that outlives ebook-convert unless its group is killed
+        self.fake_calibre(f'sleep 30 & echo $! > "{pidfile}"; wait')
+        with mock.patch.object(bot, "EBOOK_CONVERT_TIMEOUT_SECONDS", 0.5):
+            self.assertEqual(
+                bot.extract_and_convert_to_format(self.match, "epub"), (None, None)
+            )
+        with open(pidfile) as f:
+            pid = int(f.read())
+        for _ in range(50):  # reaped by init, or at least a zombie
+            try:
+                with open(f"/proc/{pid}/stat") as f:
+                    if f.read().split(") ")[1][0] == "Z":
+                        break
+            except FileNotFoundError:
+                break
+            time.sleep(0.05)
+        else:
+            os.kill(pid, 9)
+            self.fail("calibre worker survived the timeout")
+
+    def test_unsafe_source_format_is_never_converted(self):
+        for name in ("100.recipe", "100.html", "100"):
+            with self.subTest(name=name), mock.patch.object(
+                bot, "extract_book_for_match", side_effect=AssertionError
+            ):
+                self.assertEqual(
+                    bot.extract_and_convert_to_format(
+                        {**self.match, "inner_book_name": name}, "epub"
+                    ),
+                    (None, None),
+                )
 
     def test_invalid_format_is_refused_before_extraction(self):
         with mock.patch.object(bot, "extract_book_for_match", side_effect=AssertionError):
