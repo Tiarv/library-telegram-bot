@@ -9,6 +9,7 @@ from unittest import mock
 
 import bot
 from telegram.constants import ParseMode
+from telegram.error import RetryAfter, TimedOut
 
 
 def record(title, deleted="0", folder=None):
@@ -220,6 +221,35 @@ class ResultList(unittest.IsolatedAsyncioTestCase):
         everything = "".join(call.args[0] for call in calls)
         for idx in range(1, 201):
             self.assertIn(f">{idx})</a>", everything)
+
+
+    async def send_short_list(self, outcomes):
+        """Send a one-message list; `outcomes` are the results of each send."""
+        message = SimpleNamespace(reply_text=mock.AsyncMock(side_effect=outcomes))
+        matches = [{"author": "Lem", "title": "Solaris", "ext": "fb2"}]
+        with mock.patch.object(bot.asyncio, "sleep", mock.AsyncMock()) as sleep:
+            try:
+                await bot.send_matches_list(message, matches, False, "aaaaaaaa")
+                error = None
+            except Exception as e:
+                error = e
+        texts = [call.args[0] for call in message.reply_text.await_args_list]
+        return texts, [call.args[0] for call in sleep.await_args_list], error
+
+    async def test_failed_send_is_retried_once_then_reported(self):
+        texts, delays, error = await self.send_short_list([TimedOut(), None])
+        self.assertIsNone(error)
+        self.assertEqual(len(texts), 2)
+        self.assertEqual(texts[0], texts[1])  # the same chunk again
+        self.assertEqual(delays, [bot.SEND_RETRY_DELAY_SECONDS])
+
+        _, delays, error = await self.send_short_list([RetryAfter(7), None])
+        self.assertIsNone(error)
+        self.assertEqual(delays, [7])  # waits as long as Telegram asks
+
+        texts, _, error = await self.send_short_list([TimedOut(), TimedOut(), None])
+        self.assertIsInstance(error, TimedOut)
+        self.assertIn("оборван", texts[-1])  # the user is told
 
 
 class Dedupe(unittest.TestCase):

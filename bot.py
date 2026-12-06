@@ -15,7 +15,7 @@ import html
 import json
 
 import inpx_common
-from telegram.error import TelegramError
+from telegram.error import BadRequest, NetworkError, RetryAfter, TelegramError
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, BotCommand
 from telegram.constants import ParseMode
 from telegram.helpers import effective_message_type
@@ -62,6 +62,8 @@ TELEGRAM_MAX_MESSAGE_LEN = 4096
 
 CHECK_CONFIRM_THRESHOLD = 20
 SEARCH_RESULTS_MESSAGE_DELAY_SECONDS = 2.0
+# Pause before the one retry of a failed result-list message.
+SEND_RETRY_DELAY_SECONDS = 5.0
 
 # Prefix prepended to follow-up chunks of long messages.
 CONTINUATION_PREFIX = "…продолжение…\n\n"
@@ -596,25 +598,45 @@ def _fit_escaped(plain: str, budget: int) -> str:
 
 async def _send_html_chunk(message, text_html: str) -> None:
     """
-    Send one HTML message. Never slices HTML markup: if a chunk is
-    somehow over Telegram's hard limit (a bug elsewhere), fall back to
-    plain text instead of corrupting entities/tags.
+    Send one HTML message of a result list. Never slices HTML markup: if
+    a chunk is somehow over Telegram's hard limit (a bug elsewhere), fall
+    back to plain text instead of corrupting entities/tags.
+
+    A long list takes many minutes to send, so a failed send is retried
+    once (a timeout may mean the message did arrive: a repeated chunk is
+    better than a lost rest). If the list still breaks off, the user is
+    told that it is incomplete.
     """
+    text, kwargs = text_html, {"parse_mode": ParseMode.HTML}
     if len(text_html) > TELEGRAM_MAX_MESSAGE_LEN:
         logger.error(
             "HTML chunk unexpectedly over hard limit (%d chars); sending as plain text",
             len(text_html),
         )
-        text = html.unescape(text_html)
-        if len(text) > TELEGRAM_MAX_MESSAGE_LEN:
-            text = text[: TELEGRAM_MAX_MESSAGE_LEN - 1]
-        await message.reply_text(text, disable_web_page_preview=True)
-        return
-    await message.reply_text(
-        text_html,
-        parse_mode=ParseMode.HTML,
-        disable_web_page_preview=True,
-    )
+        text, kwargs = html.unescape(text_html)[: TELEGRAM_MAX_MESSAGE_LEN - 1], {}
+
+    async def send() -> None:
+        await message.reply_text(text, disable_web_page_preview=True, **kwargs)
+
+    try:
+        try:
+            await send()
+        except BadRequest:
+            raise  # Telegram refused the message itself: a retry cannot help
+        except RetryAfter as e:
+            await asyncio.sleep(e.retry_after)
+            await send()
+        except NetworkError:
+            await asyncio.sleep(SEND_RETRY_DELAY_SECONDS)
+            await send()
+    except TelegramError:
+        try:
+            await message.reply_text(
+                "Список оборван из-за ошибки связи. Повторите поиск."
+            )
+        except TelegramError:
+            pass
+        raise
 
 
 async def send_long_text(message, text: str) -> None:
