@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """
-Regenerate the CSV catalog parts consumed by the bot's /dump command.
+Regenerate the CSV catalog parts consumed by the bot's /dump command,
+and the search index used by its search (see search_index.py).
 
 The catalog is written as one or more zip files:
 
@@ -23,6 +24,7 @@ import zipfile
 from typing import Any, Dict, List
 
 import inpx_common
+import search_index
 
 os.umask(0o027)
 
@@ -44,18 +46,11 @@ logger = logging.getLogger("catalog_generator")
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CACHE_DIR = inpx_common.CACHE_DIR
 CATALOG_META_PATH = inpx_common.CATALOG_META_PATH
+SEARCH_INDEX_PATH = inpx_common.SEARCH_INDEX_PATH
 CATALOG_VERSION = 3  # bump if CSV schema changes
 
 
 # --- INPX signatures / metadata ---
-
-def get_inpx_signatures(inpx_files: List[str]) -> List[Dict[str, Any]]:
-    # os.stat raises for a vanished file: that must fail the run anyway.
-    return [
-        {"path": path, "size": st.st_size, "mtime": st.st_mtime}
-        for path, st in ((p, os.stat(p)) for p in inpx_files)
-    ]
-
 
 def save_catalog_meta(meta: Dict[str, Any]) -> None:
     """
@@ -360,6 +355,15 @@ def generate_catalog_parts(
     return part_paths
 
 
+def update_search_index(inpx_files: List[str], sigs: List[Dict[str, Any]]) -> None:
+    """Rebuild the bot's search index if the catalogs changed since it was built."""
+    if search_index.is_current(SEARCH_INDEX_PATH, sigs):
+        logger.info("Search index is already current.")
+        return
+    logger.info("Building the search index...")
+    search_index.build(SEARCH_INDEX_PATH, inpx_files, sigs)
+
+
 # --- Main entry point ---
 
 def main() -> None:
@@ -381,11 +385,13 @@ def main() -> None:
         )
         sys.exit(1)
 
-    sigs = get_inpx_signatures(inpx_files)
+    # os.stat raises for a vanished file: that must fail the run anyway.
+    sigs = inpx_common.get_inpx_signatures(inpx_files)
 
     meta = inpx_common.load_catalog_meta(CATALOG_META_PATH)
     if catalog_cache_is_valid(meta, sigs):
-        logger.info("Catalog cache is already valid. Nothing to do.")
+        logger.info("Catalog cache is already valid.")
+        update_search_index(inpx_files, sigs)
         return
 
     logger.info("Catalog cache is missing or outdated; regenerating...")
@@ -415,6 +421,7 @@ def main() -> None:
     # Only now, with the new catalog and metadata in place, remove parts
     # left over from previous generations (or failed runs).
     cleanup_old_parts(meta["parts"])
+    update_search_index(inpx_files, sigs)
     logger.info("Done.")
 
 

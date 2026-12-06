@@ -7,7 +7,10 @@ Another telegram bot that provides interface to INPX-based libraries
 
 ## What it can do:
 
-* A lookup inside multiples of INPX catalogs simultaneously
+* A lookup inside multiples of INPX catalogs simultaneously, answered in milliseconds
+  from a SQLite trigram index that `generate_catalog.py` builds nightly into `cache/search.db`
+  (about 1.8 GB on disk for 2 M records, built in about 4 minutes; until it is
+  built, or after a catalog changes, searches scan the catalogs instead and take seconds)
 * Retrieve objects' metadata from INPX catalogs
 * Retrieve objects from INPX-based library into a telegram chat
 * Convert objects' formats pre retrieval ("ebook-convert" from Calibre needed)

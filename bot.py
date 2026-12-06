@@ -14,6 +14,7 @@ import subprocess
 import html
 
 import inpx_common
+import search_index
 from telegram.error import BadRequest, NetworkError, RetryAfter, TelegramError
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, BotCommand
 from telegram.constants import ParseMode
@@ -54,6 +55,7 @@ CONVERT_LOCK = asyncio.Lock()
 
 CACHE_DIR = inpx_common.CACHE_DIR
 CATALOG_META_PATH = inpx_common.CATALOG_META_PATH
+SEARCH_INDEX_PATH = inpx_common.SEARCH_INDEX_PATH
 
 MAX_MATCH_COLLECT = 9999
 MAX_MATCH_DISPLAY = 9999
@@ -294,10 +296,11 @@ def search_in_inpx_records(pattern: str, max_collect: int = 100):
     positions come from structure.info, with defaults when it is missing
     (see inpx_common.find_field_index).
 
-    The full scan per query is deliberate: an in-RAM index would not
-    fit the service's memory cap, and searches are rare. If the
-    catalogs ever grow so far that this hurts, index the daily CSV
-    cache written by generate_catalog.py instead.
+    The search index built nightly by generate_catalog.py answers in
+    milliseconds (see search_index.py). Without a current index (not
+    built yet, or a catalog changed since), or when every word is
+    shorter than the index can look up, the catalogs are scanned whole
+    instead, which takes seconds.
 
     Returns (matches, truncated, failed); truncated is True only when the
     catalogs hold more than max_collect matching records, and failed
@@ -312,6 +315,12 @@ def search_in_inpx_records(pattern: str, max_collect: int = 100):
     if not positive_needles:
         # Negative-only queries would match (nearly) the whole catalog.
         return matches, False, failed
+
+    indexed = search_index.search(
+        SEARCH_INDEX_PATH, INPX_FILES, positive_needles, negative_needles, max_collect
+    )
+    if indexed is not None:
+        return indexed[0], indexed[1], failed
 
     for inpx_path in INPX_FILES:
         if not os.path.isfile(inpx_path):

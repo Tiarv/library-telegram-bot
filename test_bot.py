@@ -271,7 +271,11 @@ class Search(unittest.TestCase):
         self.dir = tempfile.TemporaryDirectory()
         self.addCleanup(self.dir.cleanup)
         self.inpx = os.path.join(self.dir.name, "lib.inpx")
-        patcher = mock.patch.object(bot, "INPX_FILES", [self.inpx])
+        patcher = mock.patch.multiple(
+            bot,
+            INPX_FILES=[self.inpx],
+            SEARCH_INDEX_PATH=os.path.join(self.dir.name, "search.db"),
+        )
         patcher.start()
         self.addCleanup(patcher.stop)
 
@@ -349,6 +353,88 @@ class Search(unittest.TestCase):
         self.assertEqual([m["title"] for m in matches], ["Solaris One"])
         self.assertFalse(truncated)
         self.assertEqual(failed, ["lib.inpx"])
+
+
+class IndexedSearch(Search):
+    """Every Search test again, answered from the index: the scan must not run."""
+
+    def write_inpx(self, files):
+        super().write_inpx(files)
+        self.build_index()
+        scan_forbidden = mock.patch.object(
+            bot.inpx_common, "iter_inpx_lines", side_effect=AssertionError("scanned")
+        )
+        scan_forbidden.start()
+        self.addCleanup(scan_forbidden.stop)
+
+    def build_index(self):
+        bot.search_index.build(
+            bot.SEARCH_INDEX_PATH,
+            bot.INPX_FILES,
+            bot.inpx_common.get_inpx_signatures(bot.INPX_FILES),
+        )
+
+    def test_catalog_that_breaks_mid_scan_is_reported(self):
+        # The index never opens the catalog, so a broken read cannot cut it short.
+        self.write_inpx({"a.inp": record("Solaris One"), "b.inp": record("Solaris Two")})
+        matches, truncated, failed = bot.search_in_inpx_records("solaris")
+        self.assertEqual([m["title"] for m in matches], ["Solaris One", "Solaris Two"])
+        self.assertEqual((truncated, failed), (False, []))
+
+    def test_short_words_are_checked_on_the_indexed_candidates(self):
+        self.write_inpx({"a.inp": record("Solaris One") + record("Solaris Two")})
+        matches, _, _ = bot.search_in_inpx_records("solaris on")
+        self.assertEqual([m["title"] for m in matches], ["Solaris One"])
+
+    def test_quotes_and_query_syntax_are_searched_literally(self):
+        self.write_inpx({"a.inp": record('Say "Hi" AND NOT bye*')})
+        for query in ('"hi"', "and", "bye*", '"hi" -"nope"'):
+            matches, _, _ = bot.search_in_inpx_records(query)
+            self.assertEqual(len(matches), 1, query)
+
+
+class IndexFallback(unittest.TestCase):
+    """When the index cannot answer, the scan does, with the same results."""
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.inpx = os.path.join(self.dir.name, "lib.inpx")
+        self.index = os.path.join(self.dir.name, "search.db")
+        patcher = mock.patch.multiple(
+            bot, INPX_FILES=[self.inpx], SEARCH_INDEX_PATH=self.index
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.write_inpx(record("Solaris"))
+        bot.search_index.build(
+            self.index, [self.inpx], bot.inpx_common.get_inpx_signatures([self.inpx])
+        )
+
+    def write_inpx(self, text):
+        with zipfile.ZipFile(self.inpx, "w") as zf:
+            zf.writestr("a.inp", text)
+
+    def titles(self, query):
+        return [m["title"] for m in bot.search_in_inpx_records(query)[0]]
+
+    def test_catalog_changed_after_the_build(self):
+        self.write_inpx(record("Solaris") + record("Solaris Two"))
+        os.utime(self.inpx, (1, 1))  # a new mtime even on coarse clocks
+        self.assertEqual(self.titles("solaris"), ["Solaris", "Solaris Two"])
+
+    def test_only_words_too_short_to_look_up(self):
+        with mock.patch.object(bot.search_index, "_connect_ro", side_effect=AssertionError):
+            self.assertEqual(self.titles("so"), ["Solaris"])
+
+    def test_damaged_index_file(self):
+        with open(self.index, "wb") as f:
+            f.write(b"not a database")
+        self.assertEqual(self.titles("solaris"), ["Solaris"])
+
+    def test_missing_catalog_is_reported_like_the_scan_does(self):
+        os.remove(self.inpx)
+        self.assertEqual(bot.search_in_inpx_records("solaris"), ([], False, ["lib.inpx"]))
 
 
 class PartialSearchWarning(unittest.IsolatedAsyncioTestCase):

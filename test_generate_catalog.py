@@ -34,6 +34,8 @@ class Generator(unittest.TestCase):
             BASE_DIR=tmp.name,
             CACHE_DIR=self.cache,
             CATALOG_META_PATH=os.path.join(self.cache, "catalog_meta.json"),
+            # Outside the cache dir: the tests below count its files.
+            SEARCH_INDEX_PATH=os.path.join(tmp.name, "index", "search.db"),
         )
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -194,6 +196,46 @@ class Generator(unittest.TestCase):
         rows = list(csv.reader(io.StringIO(text)))
         self.assertEqual(rows[0][0], "'=SUM(1+1)//C")  # header cell
         self.assertEqual(rows[1][-1], "'=CMD('a')!A0.inp")  # index_inner_name
+
+    def indexed_titles(self, query="lem"):
+        found = gc.search_index.search(gc.SEARCH_INDEX_PATH, [self.inpx], [query], [], 100)
+        return None if found is None else [m["title"] for m in found[0]]
+
+    def test_built_with_the_catalog_and_rebuilt_only_when_it_changes(self):
+        self.write_inpx("a.inp", record("Solaris") + record("Gone", deleted="1"))
+        gc.main()
+        self.assertEqual(self.indexed_titles(), ["Solaris"])
+        built = os.stat(gc.SEARCH_INDEX_PATH)
+
+        gc.main()  # nothing changed
+        self.assertEqual(os.stat(gc.SEARCH_INDEX_PATH).st_ino, built.st_ino)
+
+        self.write_inpx("b.inp", record("Eden"), mode="a")
+        gc.main()
+        self.assertEqual(self.indexed_titles(), ["Solaris", "Eden"])
+
+    def test_failed_build_keeps_the_old_index_and_retries_next_run(self):
+        self.write_inpx("a.inp", record("Solaris"))
+        gc.main()
+        self.write_inpx("b.inp", record("Eden"), mode="a")
+        with mock.patch.object(gc.search_index, "_insert", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                gc.main()
+        index_dir = os.path.dirname(gc.SEARCH_INDEX_PATH)
+        self.assertEqual(os.listdir(index_dir), ["search.db"])  # no temp left behind
+        self.assertIsNone(self.indexed_titles())  # old index, no longer current
+
+        gc.main()  # the CSV is valid by now; the index alone is rebuilt
+        self.assertEqual(self.indexed_titles(), ["Solaris", "Eden"])
+
+    def test_temp_file_of_a_killed_build_is_removed(self):
+        self.write_inpx("a.inp", record("Solaris"))
+        index_dir = os.path.dirname(gc.SEARCH_INDEX_PATH)
+        os.makedirs(index_dir)
+        stray = os.path.join(index_dir, ".search-killed.db.tmp")
+        open(stray, "w").close()
+        gc.main()
+        self.assertEqual(os.listdir(index_dir), ["search.db"])
 
 
 if __name__ == "__main__":

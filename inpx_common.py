@@ -447,6 +447,16 @@ def load_inpx_files_from_bot_conf(config_path) -> list[str]:
 
 CACHE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cache")
 CATALOG_META_PATH = os.path.join(CACHE_DIR, "catalog_meta.json")
+# Written by generate_catalog.py, read by the bot's search (search_index.py).
+SEARCH_INDEX_PATH = os.path.join(CACHE_DIR, "search.db")
+
+
+def get_inpx_signatures(inpx_files: list[str]) -> list[dict]:
+    """Size and mtime of every catalog; raises OSError for a missing one."""
+    return [
+        {"path": path, "size": st.st_size, "mtime": st.st_mtime}
+        for path, st in ((p, os.stat(p)) for p in inpx_files)
+    ]
 
 
 def catalog_part_name(part_index: int, generation_stamp: str) -> str:
