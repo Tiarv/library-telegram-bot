@@ -8,26 +8,88 @@ Another telegram bot that provides interface to INPX-based libraries
 ## What it can do:
 
 * A lookup inside multiples of INPX catalogs simultaneously, answered in milliseconds
-  from a SQLite trigram index that `generate_catalog.py` builds nightly into `cache/search.db`
-  (about 1.8 GB on disk for 2 M records, built in about 4 minutes; until it is
-  built, or after a catalog changes, searches scan the catalogs instead and take seconds).
-  The index holds only records whose book file is on disk and readable, and is rebuilt
-  when an archive appears or changes
+  from a SQLite trigram index that `generate_catalog.py` builds into `cache/search.db`
+  (see "Search index" below)
 * Retrieve objects' metadata from INPX catalogs
 * Retrieve objects from INPX-based library into a telegram chat
 * Convert objects' formats pre retrieval ("ebook-convert" from Calibre needed)
-* `/ask`: a free-form request ("something like Roadside Picnic, but about the sea")
-  answered by an LLM that runs its own catalog searches and may read public web pages;
-  needs an OpenAI-compatible endpoint in the `[llm]` section of `bot.conf`. The request
-  and the catalog records the model looks at are sent to that endpoint
+* `/ask`: a free-form request ("something like Roadside Picnic, but about the sea",
+  "The Master and Margarita", a misspelled title) answered by an LLM that runs its own
+  catalog searches (see "/ask" below)
 * `dupe-checker.py`: CLI diagnostic that reports exact duplicate records across the configured catalogs
+
+
+## Commands
+
+```
+/find <words>      search; space = AND, -word = NOT (plain text works too)
+/get <n> [format]  send book n of the last search, converted if a format is given
+/info <n>          all catalog fields of book n
+/compare a b       two books side by side
+/dump              the whole catalog as CSV parts
+/ask <request>     LLM search in your own words (if configured)
+```
+
+Result lists show each edition's language and format, e.g. `[en fb2]`. When `/find`
+finds nothing and `/ask` is configured, a button offers to ask the LLM instead.
+
+
+## Search index
+
+`generate_catalog.py` (daily via `generate-catalog.timer`) rebuilds the index only when
+a catalog or one of its archives changed. For ~2 M catalog records it takes about
+4 minutes and 1.1 GB of disk. Until it is built, or after a catalog changed, searches
+scan the catalogs instead: same results without the rules below, but seconds per search.
+
+What the index holds:
+
+* Only records whose book file is on disk and readable, checked the way `/get` finds it.
+* Each book file once: the same author, title, format and size in several catalogs
+  (Flibusta was forked from Lib.rus.ec; a library may come as several INPX files) is
+  kept from the first catalog in `inpx_files` whose copy is on disk. Different
+  versions of a book (other sizes) stay separate editions.
+* Deleted records (DEL = 1) only when no undeleted record has the same author and
+  title: those are books the library took off its site (often on a copyright
+  complaint) whose file is still in the archive. Lists mark them `снята`.
+  Deleted records with an undeleted twin are replaced versions and stay hidden.
+
+The CSV export (`/dump`) lists every record of every catalog, minus replaced versions.
+
+Some Lib.rus.ec archives over 4 GB state the size of their zip64 end record wrongly;
+Python's `zipfile` refuses them while other readers do not. The bot corrects that one
+field in memory when exactly this defect is present (the files are never changed).
+
+
+## /ask
+
+Optional: add an `[llm]` section to `bot.conf` (commented example in `bot.conf.example`).
+Any OpenAI-compatible endpoint with tool calling works. The model gets three tools:
+the bot's catalog search, reading a public web page, and giving the answer. It lists
+every edition it finds of the books it recommends and always looks for their Russian
+and English ones, unless the request asks for a language. It can pick only records
+it was shown, and link only to pages it opened or its web search returned.
+
+Settings worth knowing:
+
+* `model`, `reasoning_effort`: in a benchmark of OpenAI models, `gpt-5.6-luna` with
+  `reasoning_effort = none` gave nearly `gpt-5.5`'s picks for a fraction of the cost:
+  about $0.001-0.004 per request without a web search, $0.015 with one, in 3-25 seconds.
+* `api = responses`: OpenAI's `/responses` instead of `/chat/completions`; needed for
+  `web_search` and for OpenAI's gpt-6 models, which take tools only there. OpenAI then
+  stores each conversation on its side (that is how it keeps the history between turns).
+* `web_search = on`: OpenAI's hosted web search (needs `api = responses`), for books the
+  model does not know and for legally free copies. $10 per 1000 searches at OpenAI.
+* `prices`: $ per 1M input, cached input and output tokens (and optionally per 1000
+  web searches); each request's tokens, searches and estimated cost are then logged.
+
+The request, and the catalog records the model looks at, are sent to the endpoint.
 
 
 ## Installation:
 
 ### Prerequisites
 ```
-python3 >= 3.10
+python3 >= 3.11 (tested on 3.14)
 calibre - "ebook-convert" needed for format conversion (e.g. fb2 > epub)
 feel free to skip it if you do not want server side conversions
 ```
@@ -43,10 +105,11 @@ $ source venv/bin/activate
 $ pip install --upgrade pip
 $ pip install -r library-telegram-bot.git/requirements.txt
 $ cd library-telegram-bot.git
-# bot.conf holds your bot token; git ignores it, never share it
+# bot.conf holds your bot token (and the LLM key, if any); git ignores it, never share it
 $ cp bot.conf.example bot.conf
 $ vim bot.conf
 $ chmod 0400 bot.conf
+# builds the CSV catalog and the search index (several minutes for a big library)
 $ python3 ./generate_catalog.py
 $ ^D
 # cp /home/library/library-telegram-bot.git/etc/systemd/system/* /etc/systemd/system/
@@ -56,3 +119,9 @@ $ ^D
 # systemctl start library.service
 # systemctl status library.service
 ```
+
+The units assume the user `library` and the paths above; for another user, replace
+`library` in `User=`, `Group=` and the `/home/library/` paths of the copies in
+`/etc/systemd/system/`. The bot's user must be able to read the library's archives
+(e.g. through the group that owns them). The catalog job may use up to 4 GB of memory,
+mostly page cache of the index it writes; the bot itself is limited to 1 GB.
