@@ -253,15 +253,17 @@ def search_in_inpx_records(pattern: str, max_collect: int = 100):
     Records whose DEL field is "1" are skipped. The DEL and FOLDER
     positions come from structure.info, with defaults when it is missing
     (see inpx_common.find_field_index).
+
+    Returns (matches, truncated); truncated is True only when the
+    catalogs hold more than max_collect matching records.
     """
     matches: list[dict] = []
-    truncated = False
 
     positive_needles, negative_needles = inpx_common.tokenize_query(pattern)
 
     if not positive_needles:
         # Negative-only queries would match (nearly) the whole catalog.
-        return matches, truncated
+        return matches, False
 
     for inpx_path in INPX_FILES:
         if not os.path.isfile(inpx_path):
@@ -298,21 +300,23 @@ def search_in_inpx_records(pattern: str, max_collect: int = 100):
                 if not parsed:
                     continue
 
+                # One more matching record past the limit proves the list
+                # was cut; reaching the end without one means the search
+                # found exactly max_collect records and is complete.
+                if len(matches) >= max_collect:
+                    return matches, True
+
                 record = {
                     **parsed,
                     "inpx_path": inpx_path,
                     "index_inner_name": index_inner_name,
                 }
                 matches.append(record)
-
-                if len(matches) >= max_collect:
-                    truncated = True
-                    return matches, truncated
         except Exception as e:
             logger.warning("Failed to open INPX file %s: %s", inpx_path, e)
             continue
 
-    return matches, truncated
+    return matches, False
 
 
 def extract_and_convert_to_format(match: dict, target_format: str):
@@ -396,11 +400,23 @@ def extract_and_convert_to_format(match: dict, target_format: str):
                 pass
 
 
-def extract_book_for_match(match: dict):
+class BookTooBigError(Exception):
+    """A book exceeds the size limit the caller asked to enforce."""
+
+    def __init__(self, size: int):
+        super().__init__(f"{size} bytes exceed the requested limit")
+        self.size = size
+
+
+def extract_book_for_match(match: dict, max_bytes: int | None = None):
     """
     For a single INPX match dict, resolve the container and stream the
     inner book into a temporary file (size-capped; the member is never
     fully loaded into memory).
+
+    With max_bytes set, the book's recorded size is checked first and
+    BookTooBigError is raised before anything is written, so a caller
+    that cannot use an oversized book does not pay for extracting it.
 
     Returns (tmp_path, send_name) on success, or (None, None) on failure.
     """
@@ -429,6 +445,11 @@ def extract_book_for_match(match: dict):
                     container_path,
                 )
                 return None, None
+
+            if max_bytes is not None:
+                size = cf.getinfo(member_name).file_size
+                if size > max_bytes:
+                    raise BookTooBigError(size)
 
             suffix = os.path.splitext(inner_book_name)[1] or ".bin"
             fd, tmp_path = tempfile.mkstemp(suffix=suffix)
@@ -461,6 +482,8 @@ def extract_book_for_match(match: dict):
             inpx_common.MAX_EXTRACT_BYTES,
         )
         return None, None
+    except BookTooBigError:
+        raise  # the caller set the limit; it must see this
     except Exception as e:
         logger.warning(
             "Failed to open or read container %s: %s",
@@ -704,6 +727,8 @@ async def send_matches_list(
     if truncated:
         header_plain += f"+, search truncated at {MAX_MATCH_COLLECT}"
     header_plain += ").\n"
+    if total_matches > MAX_MATCH_DISPLAY:
+        header_plain += f"Показаны только первые {MAX_MATCH_DISPLAY}.\n"
 
     header = html.escape(header_plain)
 
@@ -1035,16 +1060,17 @@ async def pickfmt(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         send_original = True
 
     if send_original:
-        # Do not unpack and upload what Telegram will reject anyway.
-        size = await asyncio.to_thread(get_book_size_for_match, match)
-        if size is not None and size > TELEGRAM_DOC_LIMIT_BYTES:
-            await message.reply_text(_too_big_text(size))
+        # Do not unpack and upload what Telegram will reject anyway: the
+        # size check runs inside the extraction, before anything is written.
+        try:
+            tmp_book_path, send_name = await asyncio.to_thread(
+                extract_book_for_match,
+                match,
+                TELEGRAM_DOC_LIMIT_BYTES,
+            )
+        except BookTooBigError as e:
+            await message.reply_text(_too_big_text(e.size))
             return
-
-        tmp_book_path, send_name = await asyncio.to_thread(
-            extract_book_for_match,
-            match,
-        )
 
         if not tmp_book_path:
             await message.reply_text(

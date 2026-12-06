@@ -11,6 +11,7 @@ Another telegram bot that provides interface to INPX-based libraries
 * Retrieve objects' metadata from INPX catalogs
 * Retrieve objects from INPX-based library into a telegram chat
 * Convert objects' formats pre retrieval ("ebook-convert" from Calibre needed)
+* `dupe-checker.py`: CLI diagnostic that reports exact duplicate records across the configured catalogs
 
 
 ## Installation:

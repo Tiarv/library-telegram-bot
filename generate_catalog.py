@@ -158,6 +158,9 @@ def inpx_columns(inpx_path: str) -> List[str]:
 
     Rows are written by these names, so two libraries with different
     layouts each land in the right columns of the shared CSV.
+
+    Names are formula-sanitised: structure.info is third-party data,
+    exactly like the record values.
     """
     max_fields = 0
     for _, _, line in inpx_common.iter_inpx_lines(inpx_path):
@@ -167,7 +170,9 @@ def inpx_columns(inpx_path: str) -> List[str]:
 
     names = inpx_common.read_inpx_field_names(inpx_path) or []
     return [
-        (names[i].strip().upper() if i < len(names) else "") or f"Field{i + 1}"
+        inpx_common.sanitize_csv_cell(
+            (names[i].strip().upper() if i < len(names) else "") or f"Field{i + 1}"
+        )
         for i in range(max_fields)
     ]
 
@@ -326,7 +331,9 @@ def generate_catalog_parts(
                     zip(cols, (inpx_common.sanitize_csv_cell(p.strip()) for p in parts))
                 )
                 row["source_inpx"] = source_name
-                row["index_inner_name"] = inner_name
+                # An index file's name is a zip entry name, i.e. also
+                # third-party data: sanitise it like the record fields.
+                row["index_inner_name"] = inpx_common.sanitize_csv_cell(inner_name)
                 writer.writerow(row)
                 rows_in_part += 1
                 total_records += 1

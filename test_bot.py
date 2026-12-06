@@ -153,15 +153,46 @@ class Search(unittest.TestCase):
         matches, _ = bot.search_in_inpx_records("solaris")
         self.assertEqual(matches[0]["container_relpath"], "arch.zip")
 
+    def test_and_and_not_filters(self):
+        self.write_inpx(
+            {
+                "a.inp": record("Solaris One")
+                + record("Solaris Two")
+                + record("Eden One")
+                + record("Solaris epub")
+            }
+        )
+        # AND: every word must be present
+        matches, _ = bot.search_in_inpx_records("solaris one")
+        self.assertEqual([m["title"] for m in matches], ["Solaris One"])
+
+        # NOT: '-epub' drops records containing the word
+        matches, _ = bot.search_in_inpx_records("solaris -epub")
+        self.assertEqual([m["title"] for m in matches], ["Solaris One", "Solaris Two"])
+
+    def test_truncated_flag_only_when_more_matches_exist(self):
+        self.write_inpx(
+            {"a.inp": record("Solaris One") + record("Solaris Two") + record("Eden")}
+        )
+        matches, truncated = bot.search_in_inpx_records("solaris", 2)
+        self.assertEqual([m["title"] for m in matches], ["Solaris One", "Solaris Two"])
+        self.assertFalse(truncated)  # exactly max_collect: the list is complete
+
+        matches, truncated = bot.search_in_inpx_records("lem", 2)
+        self.assertEqual(len(matches), 2)
+        self.assertTrue(truncated)  # a third record exists past the limit
+
 
 class TooBig(unittest.IsolatedAsyncioTestCase):
-    async def test_oversized_original_is_refused_before_extraction(self):
+    async def test_oversized_original_is_refused_with_size_message(self):
         bot.MATCH_CACHE[(1, 1)] = ([{"ext": "pdf"}], False, "aaaaaaaa")
         self.addCleanup(bot.MATCH_CACHE.clear)
         update = fake_update("/get 1")
         with mock.patch.object(
-            bot, "get_book_size_for_match", return_value=80 * 1024 * 1024
-        ), mock.patch.object(bot, "extract_book_for_match", side_effect=AssertionError):
+            bot,
+            "extract_book_for_match",
+            side_effect=bot.BookTooBigError(80 * 1024 * 1024),
+        ):
             await bot.pickfmt(update, SimpleNamespace(args=["1"]))
         self.assertIn("80.00 MB", update.effective_message.reply_text.await_args[0][0])
 
@@ -233,6 +264,12 @@ class Extract(unittest.TestCase):
                 self.assertEqual(bot.extract_book_for_match(self.match), (None, None))
         self.assertEqual(os.listdir(self.tmp), [])
 
+    def test_book_over_the_limit_is_refused_without_temp_file(self):
+        with self.assertRaises(bot.BookTooBigError) as cm:
+            bot.extract_book_for_match(self.match, max_bytes=len(self.BOOK) - 1)
+        self.assertEqual(cm.exception.size, len(self.BOOK))
+        self.assertEqual(os.listdir(self.tmp), [])
+
 
 class ResultList(unittest.IsolatedAsyncioTestCase):
     async def test_every_message_fits_and_no_result_is_lost(self):
@@ -289,6 +326,16 @@ class ResultList(unittest.IsolatedAsyncioTestCase):
         self.assertIn("оборван", texts[-1])  # the user is told
 
 
+class DisplayCap(unittest.IsolatedAsyncioTestCase):
+    async def test_results_hidden_by_display_cap_are_noted(self):
+        message = SimpleNamespace(reply_text=mock.AsyncMock())
+        matches = [{"author": "Lem", "title": "Solaris", "ext": "fb2"}] * 5
+        with mock.patch.object(bot, "MAX_MATCH_DISPLAY", 2):
+            await bot.send_matches_list(message, matches, False, "aaaaaaaa")
+        header = message.reply_text.await_args_list[0].args[0]
+        self.assertIn("Показаны только первые 2", header)
+
+
 class Dedupe(unittest.TestCase):
     def test_same_archive_and_id_in_another_library_is_another_book(self):
         def rec(inpx_path, title):
@@ -301,6 +348,15 @@ class Dedupe(unittest.TestCase):
             rec("/libs/b/main.inpx", "B"),         # other library: other book
         ])
         self.assertEqual([r["title"] for r in kept], ["A", "B"])
+
+    def test_exact_duplicates_within_one_index_are_collapsed(self):
+        base = {"inpx_path": "/a/main.inpx", "index_inner_name": "i.inp",
+                "container_relpath": "", "lib_id": "",
+                "author": "Lem", "title": "T", "fields": ["T"]}
+        kept = bot.dedupe_and_sort_matches(
+            [dict(base), dict(base), {**base, "fields": ["U"], "title": "U"}]
+        )
+        self.assertEqual([r["title"] for r in kept], ["T", "U"])
 
 
 if __name__ == "__main__":

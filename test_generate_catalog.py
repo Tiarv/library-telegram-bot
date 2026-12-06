@@ -129,5 +129,22 @@ class Generator(unittest.TestCase):
         )
 
 
+    def test_formula_cells_in_header_and_index_name_are_neutralised(self):
+        # structure.info column names and index file names are zip content,
+        # i.e. third-party data: they get the same formula treatment as
+        # record values.
+        self.write_inpx("structure.info", "=SUM(1+1)//C;TITLE;")
+        self.write_inpx("=CMD('a')!A0.inp", record("Solaris"), mode="a")
+
+        gc.main()
+
+        (name,) = self.meta()["parts"]
+        with zipfile.ZipFile(os.path.join(self.cache, name)) as zf:
+            text = zf.read(zf.namelist()[0]).decode("utf-8")
+        rows = list(csv.reader(io.StringIO(text)))
+        self.assertEqual(rows[0][0], "'=SUM(1+1)//C")  # header cell
+        self.assertEqual(rows[1][-1], "'=CMD('a')!A0.inp")  # index_inner_name
+
+
 if __name__ == "__main__":
     unittest.main()
