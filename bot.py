@@ -1236,6 +1236,9 @@ async def run_ask(message, key: tuple[int, int] | None, request: str) -> None:
                 pass
 
         text = result.answer or "Модель не дала текстового ответа."
+        if result.dropped:
+            total = len(result.records) + result.dropped
+            text += f"\n\nСписок сокращён: показаны первые {len(result.records)} из {total} подобранных записей."
         if result.external:
             text += "\n\nВнешние источники (не проверены):\n" + "\n".join(
                 f"• {title} — {url}" for title, url in result.external

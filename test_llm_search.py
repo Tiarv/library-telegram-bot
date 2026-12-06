@@ -68,6 +68,16 @@ class Loop(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.external, [])  # never opened with fetch_page
         self.assertIn("1 | Лем,Станислав | Солярис |  | sf | ru | fb2", world.tool_outputs()[0])
 
+    async def test_picks_over_the_limit_are_counted_not_lost_silently(self):
+        world = FakeWorld([
+            call("search_catalog", {"queries": ["a", "b", "c"]}),
+            call("finish", {"answer": "ok", "record_ids": [1, 2, 3]}),
+        ])
+        search = lambda q: [dict(SOLARIS, inner_book_name=q)]  # one distinct file per query
+        with mock.patch.object(llm_search, "MAX_PICKS", 2):
+            result = await world.run(search=search)
+        self.assertEqual((len(result.records), result.dropped), (2, 1))
+
     async def test_a_book_file_keeps_its_id_across_searches(self):
         def search(query):  # a fresh dict per search, like the real one
             return [dict(SOLARIS, inpx_path="a.inpx", container_relpath="c.zip",

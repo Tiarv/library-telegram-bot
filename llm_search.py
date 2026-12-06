@@ -30,7 +30,8 @@ logger = logging.getLogger(__name__)
 
 RESULTS_PER_QUERY = 25  # records shown to the model per catalog query
 MAX_QUERIES_PER_CALL = 8
-MAX_PICKS = 50  # every edition of every recommended book
+# Every edition of every recommended book, but not hundreds of messages.
+MAX_PICKS = 200
 MAX_EXTERNAL = 5
 PAGE_MAX_BYTES = 1024 * 1024
 PAGE_MAX_CHARS = 8000
@@ -161,6 +162,7 @@ class Result:
     answer: str
     records: list[dict] = field(default_factory=list)
     external: list[tuple[str, str]] = field(default_factory=list)  # (title, url)
+    dropped: int = 0  # picks left out of `records` by MAX_PICKS
 
 
 class LLMError(Exception):
@@ -371,12 +373,13 @@ async def run(
     def finish(args: dict) -> Result:
         answer = args.get("answer") if isinstance(args.get("answer"), str) else ""
         ids = [i for i in args.get("record_ids") or [] if isinstance(i, int) and i in shown]
-        records = [shown[i] for i in dict.fromkeys(ids)][:MAX_PICKS]
+        picked = [shown[i] for i in dict.fromkeys(ids)]
         external = []
         for item in args.get("external") or []:
             if isinstance(item, dict) and item.get("url") in fetched:
                 external.append((str(item.get("title") or item["url"]), item["url"]))
-        return Result(answer.strip(), records, external[:MAX_EXTERNAL])
+        return Result(answer.strip(), picked[:MAX_PICKS], external[:MAX_EXTERNAL],
+                      max(0, len(picked) - MAX_PICKS))
 
     tools = {"search_catalog": search_catalog, "fetch_page": open_page}
     for step in range(cfg.max_steps):

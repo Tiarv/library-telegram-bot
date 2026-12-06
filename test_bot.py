@@ -1016,14 +1016,15 @@ class Ask(unittest.IsolatedAsyncioTestCase):
         update = fake_update("/ask как Солярис")
         status = SimpleNamespace(edit_text=mock.AsyncMock(), delete=mock.AsyncMock())
         update.effective_message.reply_text.return_value = status
-        result = bot.llm_search.Result("Вот", [{"title": "Солярис"}], [("Free", "https://f.test/")])
+        result = bot.llm_search.Result("Вот", [{"title": "Солярис"}], [("Free", "https://f.test/")], 2)
         with mock.patch.object(bot.llm_search, "run", return_value=result) as run, \
                 mock.patch.object(bot, "send_long_text") as send_text, \
                 mock.patch.object(bot, "send_matches_list") as send_list:
             await bot.ask_cmd(update, SimpleNamespace(args=["как", "Солярис"]))
         self.assertEqual(run.await_args[0][0], "как Солярис")
         self.assertEqual(send_text.await_args[0][1],
-                         "Вот\n\nВнешние источники (не проверены):\n• Free — https://f.test/")
+                         "Вот\n\nСписок сокращён: показаны первые 1 из 3 подобранных записей."
+                         "\n\nВнешние источники (не проверены):\n• Free — https://f.test/")
         self.assertEqual(send_list.await_args[0][1], [{"title": "Солярис"}])
         self.assertEqual(bot.MATCH_CACHE[(1, 1)][0], [{"title": "Солярис"}])  # /get n works
         status.delete.assert_awaited()
