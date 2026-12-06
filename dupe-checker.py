@@ -35,11 +35,12 @@ def check_duplicates() -> int:
             continue
 
         print(f"Scanning {inpx_path}...")
-        folder_index = inpx_common.find_field_index(
-            inpx_path, "FOLDER", inpx_common.DEFAULT_FOLDER_INDEX
+        names = inpx_common.read_inpx_field_names(inpx_path)
+        folder_index = inpx_common.field_index_from_names(
+            names, "FOLDER", inpx_common.DEFAULT_FOLDER_INDEX
         )
-        del_index = inpx_common.find_field_index(
-            inpx_path, "DEL", inpx_common.DEFAULT_DEL_INDEX
+        del_index = inpx_common.field_index_from_names(
+            names, "DEL", inpx_common.DEFAULT_DEL_INDEX
         )
         for inner_name, lineno, line in inpx_common.iter_inpx_lines(inpx_path):
             # Deleted records are invisible to the bot's search and to

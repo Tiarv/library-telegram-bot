@@ -61,6 +61,28 @@ class ResolveContainerPath(unittest.TestCase):
         self.assertIsNone(ic.resolve_container_path(self.inpx, "link.zip"))
         self.assertIsNone(ic.resolve_container_path(self.inpx, "dir/secret.zip"))
 
+    @unittest.skipUnless(
+        os.path.realpath("/etc") == "/etc" and os.path.isfile("/etc/hostname"),
+        "needs a real /etc directory containing a file",
+    )
+    def test_catalog_on_a_top_level_directory_cannot_reach_the_whole_disk(self):
+        # With the INPX in /etc, the parent "root" is "/" itself. The
+        # containment check must keep rejecting everything through it
+        # (it relies on no real path starting with "//"), or a catalog
+        # placed on a top-level directory could serve any readable zip
+        # on the disk.
+        with self.assertLogs(ic.logger, "WARNING"):
+            self.assertIsNone(
+                ic.resolve_container_path("/etc/lib.inpx", "etc/hostname")
+            )
+
+
+class FieldIndex(unittest.TestCase):
+    def test_default_without_names_vs_none_when_field_missing(self):
+        self.assertEqual(ic.field_index_from_names(None, "DEL", 8), 8)
+        self.assertEqual(ic.field_index_from_names(["AUTHOR", "del"], "DEL", 8), 1)
+        self.assertIsNone(ic.field_index_from_names(["AUTHOR"], "DEL", 8))
+
 
 class Records(unittest.TestCase):
     def test_parse_normal_record(self):

@@ -553,6 +553,19 @@ class LongText(unittest.IsolatedAsyncioTestCase):
             rejoined += chunk[len(bot.CONTINUATION_PREFIX):] if i else chunk
         self.assertEqual(rejoined, text)
 
+    async def test_failed_send_is_retried_once(self):
+        message = SimpleNamespace(
+            reply_text=mock.AsyncMock(side_effect=[TimedOut(), None])
+        )
+        with mock.patch.object(bot.asyncio, "sleep", mock.AsyncMock()) as sleep:
+            await bot.send_long_text(message, "Метаданные книги: коротко")
+        texts = [call.args[0] for call in message.reply_text.await_args_list]
+        self.assertEqual(texts, ["Метаданные книги: коротко"] * 2)  # sent again
+        self.assertEqual(
+            [call.args[0] for call in sleep.await_args_list],
+            [bot.SEND_RETRY_DELAY_SECONDS],
+        )
+
 
 class DisplayCap(unittest.IsolatedAsyncioTestCase):
     async def test_results_hidden_by_display_cap_are_noted(self):

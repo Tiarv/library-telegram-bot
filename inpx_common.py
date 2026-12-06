@@ -253,19 +253,25 @@ def resolve_container_path(inpx_path: str, relpath: str) -> str | None:
 # --- structure.info handling ---
 
 
-def find_field_index(inpx_path: str, field: str, default: int | None) -> int | None:
+def field_index_from_names(names, field: str, default: int | None) -> int | None:
     """
-    Return the 0-based index of `field` (e.g. "DEL", "FOLDER") declared in
-    structure.info. Without a usable structure.info return `default`;
-    with one that does not declare the field return None.
+    Return the 0-based index of `field` in already-read structure.info
+    names. Without names (no usable structure.info) return `default`;
+    with names that do not declare the field return None.
     """
-    names = read_inpx_field_names(inpx_path)
     if not names:
         return default
     for i, name in enumerate(names):
         if name.strip().upper() == field:
             return i
     return None
+
+
+def find_field_index(inpx_path: str, field: str, default: int | None) -> int | None:
+    """
+    Like field_index_from_names, reading structure.info from `inpx_path`.
+    """
+    return field_index_from_names(read_inpx_field_names(inpx_path), field, default)
 
 
 def _find_structure_info_name(names) -> str | None:

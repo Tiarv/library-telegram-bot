@@ -304,11 +304,13 @@ def search_in_inpx_records(pattern: str, max_collect: int = 100):
             logger.warning("INPX file not found: %s", inpx_path)
             continue
 
-        del_index = inpx_common.find_field_index(
-            inpx_path, "DEL", inpx_common.DEFAULT_DEL_INDEX
+        # One structure.info read per catalog covers both indexes.
+        names = inpx_common.read_inpx_field_names(inpx_path)
+        del_index = inpx_common.field_index_from_names(
+            names, "DEL", inpx_common.DEFAULT_DEL_INDEX
         )
-        folder_index = inpx_common.find_field_index(
-            inpx_path, "FOLDER", inpx_common.DEFAULT_FOLDER_INDEX
+        folder_index = inpx_common.field_index_from_names(
+            names, "FOLDER", inpx_common.DEFAULT_FOLDER_INDEX
         )
 
         try:
@@ -681,10 +683,14 @@ async def send_long_text(message, text: str) -> None:
     """
     Send plain text, chunked so that every message (including the
     continuation prefix on follow-up chunks) stays within Telegram's limit.
+
+    Sends go through _send_with_one_retry like every other listing, so a
+    flood pause or a network blip does not cut /info and /compare output
+    silently.
     """
     limit = TELEGRAM_MAX_MESSAGE_LEN
     if len(text) <= limit:
-        await message.reply_text(text)
+        await _send_with_one_retry(lambda: message.reply_text(text))
         return
 
     rest_limit = max(100, limit - len(CONTINUATION_PREFIX))
@@ -692,11 +698,10 @@ async def send_long_text(message, text: str) -> None:
     first = True
     while pos < len(text):
         take = limit if first else rest_limit
-        chunk = text[pos : pos + take]
-        if first:
-            await message.reply_text(chunk)
-        else:
-            await message.reply_text(CONTINUATION_PREFIX + chunk)
+        payload = text[pos : pos + take]
+        if not first:
+            payload = CONTINUATION_PREFIX + payload
+        await _send_with_one_retry(lambda: message.reply_text(payload))
         pos += take
         first = False
 
