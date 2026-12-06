@@ -321,12 +321,13 @@ class TooBig(unittest.IsolatedAsyncioTestCase):
 
 
 class Access(unittest.IsolatedAsyncioTestCase):
-    async def press_show_all(self, allowed_ids, button_id="aaaaaaaa"):
+    async def press_show_all(self, allowed_ids, button_id="aaaaaaaa", edit=None):
         query = SimpleNamespace(
             from_user=SimpleNamespace(id=1),
             data=f"show_all_results:{button_id}",
             message=SimpleNamespace(reply_text=mock.AsyncMock()),
             answer=mock.AsyncMock(),
+            edit_message_reply_markup=edit or mock.AsyncMock(),
         )
         update = SimpleNamespace(
             callback_query=query,
@@ -349,6 +350,19 @@ class Access(unittest.IsolatedAsyncioTestCase):
 
         send, _ = await self.press_show_all({1})
         send.assert_awaited_once()
+
+    async def test_second_tap_on_show_all_sends_nothing(self):
+        bot.MATCH_CACHE[(1, 1)] = ([{"title": "x"}], False, "aaaaaaaa")
+        self.addCleanup(bot.MATCH_CACHE.clear)
+
+        send, query = await self.press_show_all({1})
+        send.assert_awaited_once()
+        query.edit_message_reply_markup.assert_awaited_once_with(reply_markup=None)
+
+        # The racing second tap: the first one already removed the button.
+        gone = mock.AsyncMock(side_effect=bot.BadRequest("Message is not modified"))
+        send, _ = await self.press_show_all({1}, edit=gone)
+        send.assert_not_awaited()
 
     async def test_button_from_older_search_is_refused(self):
         bot.MATCH_CACHE[(1, 1)] = ([{"title": "new search"}], False, "aaaaaaaa")

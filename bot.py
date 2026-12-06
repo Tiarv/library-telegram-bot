@@ -797,59 +797,35 @@ def dedupe_and_sort_matches(matches: list[dict]) -> list[dict]:
     """
     Collapse duplicates and sort for nicer display.
 
-    Stage 1: collapse only *truly identical* records:
-      - same INPX file
-      - same index file inside INPX
-      - same full list of fields
-
-    Stage 2: if multiple records effectively point to the same physical
-    book file (same library directory + same FOLDER/its numeric analog +
-    same LIBID/its numeric analog), keep only the first one.
+    Records that point to the same book file (same library directory,
+    container and LIBID) are one book; without both a container and a
+    LIBID only truly identical records (same INPX, index file and fields)
+    are. The first one seen is kept.
 
     Then sort results to make similar items cluster together.
     """
-    # --- Stage 1: exact duplicates within the same INPX/index ---
-    by_key: dict[tuple, dict] = {}
-
-    for rec in matches:
-        fields = tuple(rec.get("fields") or [])
-        key = (
-            rec.get("inpx_path"),
-            rec.get("index_inner_name"),
-            fields,
-        )
-        if key in by_key:
-            # exact duplicate of a record we've already seen in the same INPX/index
-            continue
-        by_key[key] = rec
-
-    deduped = list(by_key.values())
-
-    # --- Stage 2: duplicates by physical location (FOLDER + LIBID) ---
-    # FOLDER's analog: container_relpath
-    # LIBID's analog: lib_id
-    seen_physical: set[tuple[str, str, str]] = set()
+    seen: set[tuple] = set()
     deduped_physical: list[dict] = []
-
-    for rec in deduped:
+    for rec in matches:
         folder = (rec.get("container_relpath") or "").strip()
         lib_id = (rec.get("lib_id") or "").strip()
-
-        # Only consider as "same physical book" if we know BOTH
         if folder and lib_id:
             # The INPX directory keeps unrelated libraries apart: the same
             # archive name and id elsewhere is a different book.
-            key2 = (
+            key = (
                 os.path.dirname(rec.get("inpx_path") or ""),
                 folder.casefold(),
                 lib_id.casefold(),
             )
-            if key2 in seen_physical:
-                # Another record that points to the same book file in the library structure
-                # -> drop it, keep only the first one we saw
-                continue
-            seen_physical.add(key2)
-
+        else:
+            key = (
+                rec.get("inpx_path"),
+                rec.get("index_inner_name"),
+                tuple(rec.get("fields") or []),
+            )
+        if key in seen:
+            continue
+        seen.add(key)
         deduped_physical.append(rec)
 
     # --- Final sort: author → title → ext → container path → INPX name → lib_id ---
@@ -1017,6 +993,15 @@ async def show_all_results_callback(
         await query.answer()
     except TelegramError:
         pass
+
+    # One list per button: a second tap that raced the first finds the
+    # button already gone (Telegram answers BadRequest) and stops here.
+    try:
+        await query.edit_message_reply_markup(reply_markup=None)
+    except BadRequest:
+        return
+    except TelegramError:
+        pass  # the list still matters more than the button
 
     key = _cache_key_from_update(update)
     cached = MATCH_CACHE.get(key) if key is not None else None
@@ -1595,7 +1580,6 @@ def main() -> None:
         CallbackQueryHandler(
             show_all_results_callback,
             pattern="^show_all_results",
-            block=False,
         )
     )
 

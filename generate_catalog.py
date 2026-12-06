@@ -52,12 +52,6 @@ CATALOG_VERSION = 3  # bump if CSV schema changes
 def get_inpx_signatures(inpx_files: List[str]) -> List[Dict[str, Any]]:
     sigs: List[Dict[str, Any]] = []
     for path in inpx_files:
-        path = path.strip()
-        if not path:
-            continue
-        if not os.path.isfile(path):
-            logger.warning("INPX file not found while scanning: %s", path)
-            continue
         try:
             st = os.stat(path)
         except OSError as e:
@@ -218,9 +212,9 @@ def generate_catalog_parts(
     os.makedirs(CACHE_DIR, exist_ok=True)
 
     logger.info("Reading the column layout of every INPX...")
-    columns = {
-        path: inpx_columns(path) for path in inpx_files if os.path.isfile(path)
-    }
+    # No isfile() filter here or below: a catalog that vanished since main()
+    # checked must fail the run, not be left out of a catalog marked valid.
+    columns = {path: inpx_columns(path) for path in inpx_files}
     if not any(columns.values()):
         logger.warning("No INPX records found; catalog will be empty.")
 
@@ -309,10 +303,6 @@ def generate_catalog_parts(
 
     try:
         for inpx_path in inpx_files:
-            inpx_path = inpx_path.strip()
-            if not inpx_path or not os.path.isfile(inpx_path):
-                continue
-
             logger.info("Processing INPX: %s", inpx_path)
             # Folder and file name only: the CSV goes to users, who need to
             # tell libraries apart but not to see the server's full paths.

@@ -73,6 +73,27 @@ class Generator(unittest.TestCase):
                 gc.main()
         self.assertEqual(sorted(os.listdir(self.cache)), good)
 
+    def test_library_vanishing_mid_run_fails_the_run(self):
+        # e.g. a network mount drops after main() checked the files: the
+        # run must fail, not save a catalog without that library and
+        # mark it valid until the INPX changes.
+        other = os.path.join(os.path.dirname(self.inpx), "other.inpx")
+        with open(os.path.join(os.path.dirname(self.inpx), "bot.conf"), "w") as f:
+            f.write(f"[bot]\ninpx_files = {self.inpx}, {other}\n")
+        self.write_inpx("a.inp", record("Solaris"))
+        self.write_inpx("b.inp", record("Eden"), path=other)
+        real = gc.inpx_columns
+
+        def columns_then_lose_other(path):
+            if path == self.inpx:
+                os.remove(other)
+            return real(path)
+
+        with mock.patch.object(gc, "inpx_columns", columns_then_lose_other):
+            with self.assertRaises(FileNotFoundError):
+                gc.main()
+        self.assertIsNone(self.meta())
+
     def test_hand_edited_meta_of_wrong_shape_regenerates(self):
         self.write_inpx("a.inp", record("Solaris"))
         gc.main()
