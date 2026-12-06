@@ -1,4 +1,5 @@
 """Run with: python3 -m unittest (needs python-telegram-bot installed)"""
+import asyncio
 import functools
 import json
 import os
@@ -1027,6 +1028,32 @@ class Ask(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(bot.MATCH_CACHE[(1, 1)][0], [{"title": "Солярис"}])  # /get n works
         status.delete.assert_awaited()
         self.assertEqual(bot.ASK_BUSY, set())
+
+    async def test_progress_shows_elapsed_time_steps_and_typing(self):
+        update = fake_update("/ask x")
+        message = update.effective_message
+        message.reply_chat_action = mock.AsyncMock()
+        status = SimpleNamespace(edit_text=mock.AsyncMock(), delete=mock.AsyncMock())
+        message.reply_text.return_value = status
+
+        async def slow_run(request, cfg, client, search, progress):
+            await progress("🔎 Ищу в каталоге: лем")
+            await asyncio.sleep(0.05)  # a few ticks while the model "thinks"
+            await progress("🔎 Ищу в каталоге: уир")
+            return bot.llm_search.Result("ok")
+
+        with mock.patch.object(bot.llm_search, "run", slow_run), \
+                mock.patch.object(bot, "ASK_TICK_SECONDS", 0.01), \
+                mock.patch.object(bot, "send_long_text"):
+            await bot.ask_cmd(update, SimpleNamespace(args=["x"]))
+        last = status.edit_text.await_args[0][0]
+        self.assertRegex(last, r"^🤔 Подбираю книги… \d+ с\n🔎 Ищу в каталоге: лем\n🔎 Ищу в каталоге: уир$")
+        self.assertGreater(status.edit_text.await_count, 2)  # ticks between the steps
+        message.reply_chat_action.assert_awaited_with(bot.ChatAction.TYPING)
+        edits = status.edit_text.await_count
+        await asyncio.sleep(0.05)
+        self.assertEqual(status.edit_text.await_count, edits)  # ticking stopped
+        status.delete.assert_awaited()
 
     async def test_one_request_at_a_time_per_user(self):
         update = fake_update("/ask x")

@@ -12,6 +12,7 @@ import tempfile
 import signal
 import subprocess
 import html
+import time
 
 import httpx
 
@@ -20,7 +21,7 @@ import llm_search
 import search_index
 from telegram.error import BadRequest, NetworkError, RetryAfter, TelegramError
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, BotCommand
-from telegram.constants import ParseMode
+from telegram.constants import ChatAction, ParseMode
 from telegram.helpers import effective_message_type
 from telegram.ext import (
     ApplicationBuilder,
@@ -60,6 +61,10 @@ LLM_CONFIG: llm_search.Config | None = None
 LLM_SEARCH_COLLECT = 200
 # Longer requests are cut: every word is sent to the model on each step.
 LLM_MAX_REQUEST_CHARS = 2000
+# /ask status: refreshed this often (Telegram's "typing…" lasts about 5 s),
+# showing the last ASK_STATUS_STEPS steps under the elapsed time.
+ASK_TICK_SECONDS = 4.0
+ASK_STATUS_STEPS = 6
 # (chat_id, user_id) with an /ask running: one at a time per user.
 ASK_BUSY: set[tuple[int, int]] = set()
 # (chat_id, user_id) -> (token, query) of the last empty /find, for its
@@ -1183,14 +1188,34 @@ async def run_ask(message, key: tuple[int, int] | None, request: str) -> None:
         return
     ASK_BUSY.add(key)
     try:
-        status = await message.reply_text("🤔 Думаю…")
+        status = await message.reply_text("🤔 Подбираю книги…")
+        started = time.monotonic()
+        steps: list[str] = []
 
-        async def progress(text: str) -> None:
+        async def show() -> None:
+            lines = [f"🤔 Подбираю книги… {int(time.monotonic() - started)} с"]
+            lines += steps[-ASK_STATUS_STEPS:]
             try:
-                await status.edit_text(text[:TELEGRAM_MAX_MESSAGE_LEN])
+                await status.edit_text("\n".join(lines)[:TELEGRAM_MAX_MESSAGE_LEN])
             except TelegramError:
                 pass  # progress is cosmetic
 
+        async def progress(text: str) -> None:
+            steps.append(text if len(text) <= 300 else text[:299] + "…")
+            await show()
+
+        async def tick() -> None:
+            # Most of the wait is the model thinking between steps: keep the
+            # chat's "typing…" and the elapsed time moving meanwhile.
+            while True:
+                try:
+                    await message.reply_chat_action(ChatAction.TYPING)
+                except TelegramError:
+                    pass
+                await asyncio.sleep(ASK_TICK_SECONDS)
+                await show()
+
+        ticker = asyncio.create_task(tick())
         try:
             async with asyncio.timeout(LLM_CONFIG.timeout_seconds):
                 async with httpx.AsyncClient() as client:
@@ -1204,6 +1229,7 @@ async def run_ask(message, key: tuple[int, int] | None, request: str) -> None:
             await message.reply_text(f"Не удалось получить ответ ИИ: {e}.")
             return
         finally:
+            ticker.cancel()
             try:
                 await status.delete()
             except TelegramError:
