@@ -31,6 +31,13 @@ def fake_update(text):
     )
 
 
+def _tiny_inpx(path):
+    """An existing, readable INPX: a valid (empty) zip archive."""
+    with zipfile.ZipFile(path, "w"):
+        pass
+    return path
+
+
 class DeepLinks(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         bot.MATCH_CACHE[(1, 1)] = ([{"title": "new search"}], False, "aaaaaaaa")
@@ -75,26 +82,44 @@ class LibraryGone(unittest.IsolatedAsyncioTestCase):
         self.assertIn("недоступен", update.effective_message.reply_text.await_args[0][0])
 
     async def test_partially_missing_catalog_searches_the_rest_with_a_warning(self):
-        update = fake_update("lem")
-        with mock.patch.object(
-            bot, "INPX_FILES", [__file__, "/nonexistent/lib.inpx"]
-        ), mock.patch.object(
-            bot, "search_in_inpx_records", return_value=([], False)
-        ) as search:
-            await bot.check_inpx(update, SimpleNamespace(args=None))
+        with tempfile.TemporaryDirectory() as tmp:
+            update = fake_update("lem")
+            with mock.patch.object(
+                bot, "INPX_FILES", [_tiny_inpx(os.path.join(tmp, "lib.inpx")),
+                                    "/nonexistent/lib.inpx"]
+            ), mock.patch.object(
+                bot, "search_in_inpx_records", return_value=([], False)
+            ) as search:
+                await bot.check_inpx(update, SimpleNamespace(args=None))
         search.assert_called_once()
         first_reply = update.effective_message.reply_text.await_args_list[0].args[0]
         self.assertIn("lib.inpx", first_reply)
         self.assertIn("Ищу", first_reply)
 
+    async def test_unreadable_catalog_is_not_reported_as_book_not_found(self):
+        # e.g. the catalog file is being replaced on disk right now
+        with tempfile.TemporaryDirectory() as tmp:
+            half = os.path.join(tmp, "half-copied.inpx")
+            with open(half, "wb") as f:
+                f.write(b"PK\x03\x04truncated")
+            update = fake_update("lem")
+            with mock.patch.object(bot, "INPX_FILES", [half]), mock.patch.object(
+                bot, "search_in_inpx_records", side_effect=AssertionError
+            ):
+                await bot.check_inpx(update, SimpleNamespace(args=None))
+        self.assertIn("недоступен", update.effective_message.reply_text.await_args[0][0])
+
 
 class LongQuery(unittest.IsolatedAsyncioTestCase):
     async def test_very_long_query_is_still_searched(self):
-        update = fake_update("x" * 4096)
-        with mock.patch.object(bot, "INPX_FILES", [__file__]), mock.patch.object(
-            bot, "search_in_inpx_records", return_value=([], False)
-        ) as search:
-            await bot.check_inpx(update, SimpleNamespace(args=None))
+        with tempfile.TemporaryDirectory() as tmp:
+            update = fake_update("x" * 4096)
+            with mock.patch.object(
+                bot, "INPX_FILES", [_tiny_inpx(os.path.join(tmp, "lib.inpx"))]
+            ), mock.patch.object(
+                bot, "search_in_inpx_records", return_value=([], False)
+            ) as search:
+                await bot.check_inpx(update, SimpleNamespace(args=None))
         search.assert_called_once()
         for call in update.effective_message.reply_text.await_args_list:
             self.assertLessEqual(len(call.args[0]), bot.TELEGRAM_MAX_MESSAGE_LEN)
@@ -250,10 +275,10 @@ class TooBig(unittest.IsolatedAsyncioTestCase):
 
 
 class Access(unittest.IsolatedAsyncioTestCase):
-    async def press_show_all(self, allowed_ids):
+    async def press_show_all(self, allowed_ids, button_id="aaaaaaaa"):
         query = SimpleNamespace(
             from_user=SimpleNamespace(id=1),
-            data="show_all_results:aaaaaaaa",
+            data=f"show_all_results:{button_id}",
             message=SimpleNamespace(reply_text=mock.AsyncMock()),
             answer=mock.AsyncMock(),
         )
@@ -278,6 +303,19 @@ class Access(unittest.IsolatedAsyncioTestCase):
 
         send, _ = await self.press_show_all({1})
         send.assert_awaited_once()
+
+    async def test_button_from_older_search_is_refused(self):
+        bot.MATCH_CACHE[(1, 1)] = ([{"title": "new search"}], False, "aaaaaaaa")
+        self.addCleanup(bot.MATCH_CACHE.clear)
+
+        # The button still carries the id of the search it was made for;
+        # it must not list the results of a newer search.
+        send, query = await self.press_show_all({1}, button_id="bbbbbbbb")
+        send.assert_not_awaited()
+        self.assertIn(
+            "Результаты поиска недоступны",
+            query.message.reply_text.await_args[0][0],
+        )
 
 
 class Extract(unittest.TestCase):

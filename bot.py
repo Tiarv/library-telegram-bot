@@ -84,33 +84,62 @@ def format_mb(bytes_size: int) -> str:
     return f"{mb:.2f} MB"
 
 
-def get_book_size_for_match(match: dict) -> int | None:
+@contextlib.contextmanager
+def open_book_member(match: dict):
     """
-    Return the extracted (decompressed) size of the book in bytes, as
-    recorded in its container zip, or None if the book cannot be located.
+    Open the container zip of a match and locate the book's member in it.
+
+    Yields (zip, member_name), or (None, None) when the container or the
+    member cannot be found (logged either way). The zip is closed on
+    exit; exceptions raised by the caller inside the with-block are
+    passed through untouched.
     """
     container_path = inpx_common.resolve_container_path(
         match["inpx_path"], match["container_relpath"]
     )
     if not container_path:
-        return None
+        logger.warning(
+            "Container not found for relpath=%s (from %s -> %s)",
+            match["container_relpath"],
+            match["inpx_path"],
+            match["index_inner_name"],
+        )
+        yield None, None
+        return
 
     try:
-        with zipfile.ZipFile(container_path, "r") as cf:
-            member_name = inpx_common.locate_book_member(
-                cf, match["inner_book_name"]
-            )
-            if not member_name:
-                return None
-            return cf.getinfo(member_name).file_size
+        cf = zipfile.ZipFile(container_path, "r")
+        member_name = inpx_common.locate_book_member(cf, match["inner_book_name"])
     except Exception as e:
+        logger.warning("Failed to open or read container %s: %s", container_path, e)
+        yield None, None
+        return
+
+    if not member_name:
         logger.warning(
-            "Failed to measure book %s in %s: %s",
-            match.get("inner_book_name"),
+            "Inner book %s not found in container %s",
+            match["inner_book_name"],
             container_path,
-            e,
         )
-        return None
+        cf.close()
+        yield None, None
+        return
+
+    try:
+        yield cf, member_name
+    finally:
+        cf.close()
+
+
+def get_book_size_for_match(match: dict) -> int | None:
+    """
+    Return the extracted (decompressed) size of the book in bytes, as
+    recorded in its container zip, or None if the book cannot be located.
+    """
+    with open_book_member(match) as (cf, member_name):
+        if cf is None:
+            return None
+        return cf.getinfo(member_name).file_size
 
 
 def _too_big_text(size: int) -> str:
@@ -253,6 +282,11 @@ def search_in_inpx_records(pattern: str, max_collect: int = 100):
     Records whose DEL field is "1" are skipped. The DEL and FOLDER
     positions come from structure.info, with defaults when it is missing
     (see inpx_common.find_field_index).
+
+    The full scan per query is deliberate: an in-RAM index would not
+    fit the service's memory cap, and searches are rare. If the
+    catalogs ever grow so far that this hurts, index the daily CSV
+    cache written by generate_catalog.py instead.
 
     Returns (matches, truncated); truncated is True only when the
     catalogs hold more than max_collect matching records.
@@ -420,32 +454,13 @@ def extract_book_for_match(match: dict, max_bytes: int | None = None):
 
     Returns (tmp_path, send_name) on success, or (None, None) on failure.
     """
-    inpx_path = match["inpx_path"]
-    container_relpath = match["container_relpath"]
     inner_book_name = match["inner_book_name"]
 
-    container_path = inpx_common.resolve_container_path(inpx_path, container_relpath)
-    if not container_path:
-        logger.warning(
-            "Container not found for relpath=%s (from %s -> %s)",
-            container_relpath,
-            inpx_path,
-            match["index_inner_name"],
-        )
-        return None, None
+    with open_book_member(match) as (cf, member_name):
+        if cf is None:
+            return None, None
 
-    try:
-        with zipfile.ZipFile(container_path, "r") as cf:
-            member_name = inpx_common.locate_book_member(cf, inner_book_name)
-
-            if not member_name:
-                logger.warning(
-                    "Inner book %s not found in container %s",
-                    inner_book_name,
-                    container_path,
-                )
-                return None, None
-
+        try:
             if max_bytes is not None:
                 size = cf.getinfo(member_name).file_size
                 if size > max_bytes:
@@ -464,33 +479,31 @@ def extract_book_for_match(match: dict, max_bytes: int | None = None):
                         os.remove(tmp_path)
                     except OSError:
                         pass
-
-            logger.info(
-                "Extracted book: %s (from container %s; INPX %s -> %s)",
-                tmp_path,
-                container_path,
-                inpx_path,
-                match["index_inner_name"],
+        except inpx_common.ExtractTooLargeError:
+            logger.warning(
+                "Book %s exceeds the extraction limit of %d bytes",
+                inner_book_name,
+                inpx_common.MAX_EXTRACT_BYTES,
             )
+            return None, None
+        except BookTooBigError:
+            raise  # the caller set the limit; it must see this
+        except Exception as e:
+            logger.warning(
+                "Failed to extract book %s: %s",
+                inner_book_name,
+                e,
+            )
+            return None, None
 
-            return tmp_path, inner_book_name
-    except inpx_common.ExtractTooLargeError:
-        logger.warning(
-            "Book %s in %s exceeds the extraction limit of %d bytes",
-            inner_book_name,
-            container_path,
-            inpx_common.MAX_EXTRACT_BYTES,
+        logger.info(
+            "Extracted book: %s (container %s, INPX %s -> %s)",
+            tmp_path,
+            match["container_relpath"],
+            match["inpx_path"],
+            match["index_inner_name"],
         )
-        return None, None
-    except BookTooBigError:
-        raise  # the caller set the limit; it must see this
-    except Exception as e:
-        logger.warning(
-            "Failed to open or read container %s: %s",
-            container_path,
-            e,
-        )
-        return None, None
+        return tmp_path, inner_book_name
 
 
 def _parse_index(raw: str) -> int | None:
@@ -884,8 +897,12 @@ async def check_inpx(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         )
         return
 
-    # E.g. the library disk is not mounted: that is not "не найдено".
-    missing = [os.path.basename(p) for p in INPX_FILES if not os.path.isfile(p)]
+    # A missing catalog (disk not mounted) or an unreadable one (e.g.
+    # being replaced on disk right now) is not "не найдено":
+    # zipfile.is_zipfile is a cheap check that is False for both.
+    missing = [
+        os.path.basename(p) for p in INPX_FILES if not zipfile.is_zipfile(p)
+    ]
     if len(missing) == len(INPX_FILES):
         await message.reply_text("Каталог недоступен. Попробуйте позже.")
         return

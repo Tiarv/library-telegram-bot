@@ -1,6 +1,7 @@
 """Run with: python3 -m unittest"""
 import csv
 import io
+import json
 import os
 import tempfile
 import unittest
@@ -71,6 +72,22 @@ class Generator(unittest.TestCase):
             with self.assertLogs("inpx_common", "WARNING"), self.assertRaises(OSError):
                 gc.main()
         self.assertEqual(sorted(os.listdir(self.cache)), good)
+
+    def test_hand_edited_meta_of_wrong_shape_regenerates(self):
+        self.write_inpx("a.inp", record("Solaris"))
+        gc.main()
+        with open(gc.CATALOG_META_PATH, "w") as f:
+            # Valid JSON, wrong shape: must count as "cache invalid" and
+            # be regenerated, not crash the daily job forever.
+            json.dump(
+                {"version": 3, "inpx_files": [{"path": self.inpx}], "parts": [1]}, f
+            )
+
+        gc.main()
+
+        self.assertEqual(self.meta()["version"], gc.CATALOG_VERSION)
+        for name in self.meta()["parts"]:
+            self.assertTrue(os.path.isfile(os.path.join(self.cache, name)))
 
     def test_missing_part_file_is_regenerated(self):
         self.write_inpx("a.inp", record("Solaris"))

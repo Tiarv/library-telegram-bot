@@ -110,7 +110,14 @@ def catalog_cache_is_valid(
     if not isinstance(prev_sigs, list):
         return False
 
-    prev_map = {e["path"]: (e["size"], e["mtime"]) for e in prev_sigs if "path" in e}
+    # A hand-damaged meta file must count as "cache invalid" (the run
+    # below then regenerates and overwrites it), not crash the daily
+    # job forever.
+    prev_map = {
+        e["path"]: (e["size"], e["mtime"])
+        for e in prev_sigs
+        if isinstance(e, dict) and all(k in e for k in ("path", "size", "mtime"))
+    }
     curr_map = {e["path"]: (e["size"], e["mtime"]) for e in current_sigs if "path" in e}
 
     if prev_map.keys() != curr_map.keys():
