@@ -26,15 +26,15 @@ feel free to skip it if you do not want server side conversions
 ```
 # adduser library
 # su - library
+# clone into the exact directory the systemd units expect
+$ git clone https://github.com/Tiarv/library-telegram-bot.git library-telegram-bot.git
 $ python3 -m venv venv
 $ source venv/bin/activate
 $ pip install --upgrade pip
-$ pip install -r requirements.txt
-# clone into the exact directory the systemd units expect
-$ git clone https://github.com/Tiarv/library-telegram-bot.git library-telegram-bot.git
+$ pip install -r library-telegram-bot.git/requirements.txt
 $ cd library-telegram-bot.git
-# populate bot.conf with your credentials
-# NOTE: the real bot.conf holds your bot token - never commit or share it
+# bot.conf holds your bot token; git ignores it, never share it
+$ cp bot.conf.example bot.conf
 $ vim bot.conf
 $ chmod 0400 bot.conf
 $ python3 ./generate_catalog.py

@@ -6,8 +6,6 @@ import re
 import secrets
 import logging
 import configparser
-import time
-from collections import OrderedDict
 from pathlib import Path
 import zipfile
 import asyncio
@@ -15,8 +13,6 @@ import tempfile
 import subprocess
 import html
 import json
-import hashlib
-import threading
 
 import inpx_common
 from telegram.error import TelegramError
@@ -58,32 +54,11 @@ CONVERT_LOCK = asyncio.Lock()
 CACHE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cache")
 CATALOG_META_PATH = os.path.join(CACHE_DIR, "catalog_meta.json")
 
-SEARCH_CACHE_PATH = os.path.join(CACHE_DIR, "search_cache.json")
-
-# Global search cache: shared between all chats, keyed by a hash of the
-# normalized query. Bounded by MAX_SEARCH_CACHE_ENTRIES / _BYTES with
-# oldest-first eviction.
-SEARCH_CACHE: OrderedDict[str, dict] = OrderedDict()
-SEARCH_CACHE_GENERATION: str | None = None
-SEARCH_CACHE_LOCK = threading.Lock()
-_SEARCH_CACHE_SIZES: dict[str, int] = {}
-_SEARCH_CACHE_DIRTY = False
-_SEARCH_CACHE_LAST_SAVE = 0.0
-
-# Persistent search cache: on-disk schema and bounds
-SEARCH_CACHE_SCHEMA = 2
-MAX_SEARCH_CACHE_ENTRIES = 128
-MAX_SEARCH_CACHE_BYTES = 96 * 1024 * 1024
-SEARCH_CACHE_MIN_SAVE_INTERVAL_SECONDS = 30.0
-
 MAX_MATCH_COLLECT = 9999
 MAX_MATCH_DISPLAY = 9999
 
-TELEGRAM_MAX_MESSAGE_LEN = 3900
-TELEGRAM_HARD_LIMIT = 4096
-
-MAX_CAPTION_LEN = 1024
-CAPTION_HARD_LIMIT = 1024
+# Telegram's hard limit for one message.
+TELEGRAM_MAX_MESSAGE_LEN = 4096
 
 CHECK_CONFIRM_THRESHOLD = 20
 SEARCH_RESULTS_MESSAGE_DELAY_SECONDS = 2.0
@@ -147,13 +122,11 @@ def _too_big_text(size: int) -> str:
 
 def build_safe_caption(prefix: str, match: dict) -> str:
     """
-    Build a Telegram-safe caption from match fields:
-      - prefix (e.g. 'found' or 'found (converted to EPUB)')
-      - author, title, id, ext
+    Build a Telegram caption from match fields: prefix (e.g. 'found
+    (original file)'), then author, title and ext.
 
-    The returned caption is guaranteed to fit MAX_CAPTION_LEN (and thus
-    Telegram's 1024-character caption limit): every component is trimmed
-    and the final result is hard-bounded.
+    Every field is trimmed, so with the short prefixes used here the
+    result stays under Telegram's 1024-character caption limit.
     """
     author = (match.get("author") or "").strip()
     title = (match.get("title") or "").strip()
@@ -169,34 +142,22 @@ def build_safe_caption(prefix: str, match: dict) -> str:
     title = shorten(title, 400)
     ext = shorten(ext, 48)
 
-    candidates = (
-        f"{prefix}\n(author: {author}, title: {title}, ext: {ext})",
-        f"{prefix}\n(title: {title}, ext: {ext})",
-        f"{prefix}\n(ext: {ext})",
-        prefix,
-    )
-
-    for caption in candidates:
-        if len(caption) <= MAX_CAPTION_LEN:
-            return caption
-
-    # Ultimate guarantee (only reachable with an absurdly small
-    # MAX_CAPTION_LEN or a gigantic prefix).
-    return shorten(prefix, max(1, MAX_CAPTION_LEN - 1))
+    return f"{prefix}\n(author: {author}, title: {title}, ext: {ext})"
 
 
 def load_config() -> None:
     """Load config from bot.conf in the same directory as this script."""
     global ALLOWED_USER_IDS, INPX_FILES, BOT_TOKEN
     global MAX_MATCH_COLLECT, MAX_MATCH_DISPLAY
-    global TELEGRAM_MAX_MESSAGE_LEN, MAX_CAPTION_LEN
     global CHECK_CONFIRM_THRESHOLD, SEARCH_RESULTS_MESSAGE_DELAY_SECONDS
 
     script_dir = Path(__file__).resolve().parent
     config_path = script_dir / "bot.conf"
 
     if not config_path.is_file():
-        raise RuntimeError(f"Config file not found: {config_path}")
+        raise RuntimeError(
+            f"Config file not found: {config_path} (copy bot.conf.example)"
+        )
 
     cfg = configparser.ConfigParser()
     cfg.read(config_path)
@@ -247,12 +208,6 @@ def load_config() -> None:
         MAX_MATCH_DISPLAY = section.getint(
             "max_match_display", fallback=MAX_MATCH_DISPLAY
         )
-        raw_msg_len = section.getint(
-            "telegram_max_message_len", fallback=TELEGRAM_MAX_MESSAGE_LEN
-        )
-        raw_caption_len = section.getint(
-            "max_caption_len", fallback=MAX_CAPTION_LEN
-        )
         CHECK_CONFIRM_THRESHOLD = section.getint(
             "check_confirm_threshold", fallback=CHECK_CONFIRM_THRESHOLD
         )
@@ -263,22 +218,7 @@ def load_config() -> None:
     except ValueError as e:
         raise RuntimeError(f"Invalid numeric value in [bot] section: {e}") from e
 
-    # Guardrails: reject configurations that cannot work at runtime
-    # (Telegram hard limits are 4096 chars per message, 1024 per caption).
-    if not 500 <= raw_msg_len <= TELEGRAM_HARD_LIMIT:
-        raise RuntimeError(
-            f"telegram_max_message_len must be between 500 and "
-            f"{TELEGRAM_HARD_LIMIT} (got {raw_msg_len})"
-        )
-    TELEGRAM_MAX_MESSAGE_LEN = raw_msg_len
-
-    if not 200 <= raw_caption_len <= CAPTION_HARD_LIMIT:
-        raise RuntimeError(
-            f"max_caption_len must be between 200 and {CAPTION_HARD_LIMIT} "
-            f"(got {raw_caption_len})"
-        )
-    MAX_CAPTION_LEN = raw_caption_len
-
+    # Guardrails: reject configurations that cannot work at runtime.
     if not 1 <= MAX_MATCH_COLLECT <= 100_000:
         raise RuntimeError(
             f"max_match_collect must be between 1 and 100000 (got {MAX_MATCH_COLLECT})"
@@ -333,10 +273,6 @@ def search_in_inpx_records(pattern: str, max_collect: int = 100):
     matches: list[dict] = []
     truncated = False
 
-    if not INPX_FILES:
-        logger.warning("No INPX files configured")
-        return matches, truncated
-
     positive_needles, negative_needles = inpx_common.tokenize_query(pattern)
 
     if not positive_needles:
@@ -344,10 +280,6 @@ def search_in_inpx_records(pattern: str, max_collect: int = 100):
         return matches, truncated
 
     for inpx_path in INPX_FILES:
-        inpx_path = inpx_path.strip()
-        if not inpx_path:
-            continue
-
         if not os.path.isfile(inpx_path):
             logger.warning("INPX file not found: %s", inpx_path)
             continue
@@ -395,237 +327,6 @@ def search_in_inpx_records(pattern: str, max_collect: int = 100):
         except Exception as e:
             logger.warning("Failed to open INPX file %s: %s", inpx_path, e)
             continue
-
-    return matches, truncated
-
-
-def _get_catalog_generation_for_search_cache() -> str:
-    """
-    Fingerprint of the configured INPX files (path, size, mtime). The
-    search cache is dropped whenever it changes, i.e. as soon as a
-    catalog is replaced or the configured file set differs.
-    """
-    sigs: list[str] = []
-    for path in INPX_FILES:
-        try:
-            st = os.stat(path)
-            sigs.append(f"{path}:{st.st_size}:{st.st_mtime_ns}")
-        except OSError:
-            sigs.append(f"{path}:missing")
-    return "|".join(sigs)
-
-
-def _search_cache_key(pattern: str, max_matches: int) -> str:
-    """
-    Build a stable, order-insensitive key for the search cache.
-
-    - Normalize case + whitespace via the shared tokenizer.
-    - Deduplicate and sort tokens, so "lem epub" and "epub lem" hit the
-      same key.
-    """
-    positive, negative = inpx_common.tokenize_query(pattern)
-    canonical_query = " ".join(
-        sorted(set(positive)) + [f"-{t}" for t in sorted(set(negative))]
-    )
-
-    raw_key = f"{canonical_query}||{max_matches}"
-    return hashlib.sha1(raw_key.encode("utf-8"), usedforsecurity=False).hexdigest()
-
-
-def _search_cache_entry_size(entry: dict) -> int:
-    return len(json.dumps(entry, ensure_ascii=False).encode("utf-8"))
-
-
-def _store_search_cache_entry_locked(cache_key: str, entry: dict, size: int) -> None:
-    """
-    Insert an entry and evict oldest ones until within bounds.
-    Must be called while holding SEARCH_CACHE_LOCK.
-    """
-    if cache_key in SEARCH_CACHE:
-        del SEARCH_CACHE[cache_key]
-        _SEARCH_CACHE_SIZES.pop(cache_key, None)
-
-    SEARCH_CACHE[cache_key] = entry
-    _SEARCH_CACHE_SIZES[cache_key] = size
-
-    total = sum(_SEARCH_CACHE_SIZES.values())
-    while SEARCH_CACHE and (
-        len(SEARCH_CACHE) > MAX_SEARCH_CACHE_ENTRIES
-        or total > MAX_SEARCH_CACHE_BYTES
-    ):
-        evicted_key, _ = SEARCH_CACHE.popitem(last=False)
-        total -= _SEARCH_CACHE_SIZES.pop(evicted_key, 0)
-
-
-def _load_search_cache_from_disk(current_generation: str | None) -> None:
-    """
-    Load search cache from SEARCH_CACHE_PATH if it matches the current
-    catalog generation and the on-disk schema. Otherwise start empty.
-    """
-    global SEARCH_CACHE, SEARCH_CACHE_GENERATION, _SEARCH_CACHE_SIZES
-
-    SEARCH_CACHE = OrderedDict()
-    _SEARCH_CACHE_SIZES = {}
-    SEARCH_CACHE_GENERATION = current_generation
-
-    if not os.path.isfile(SEARCH_CACHE_PATH):
-        return
-
-    try:
-        with open(SEARCH_CACHE_PATH, "r", encoding="utf-8") as f:
-            data = json.load(f)
-    except Exception as e:
-        logger.warning("Failed to load search cache: %s", e)
-        return
-
-    if not isinstance(data, dict):
-        return
-    if data.get("schema") != SEARCH_CACHE_SCHEMA:
-        logger.info("Discarding search cache with unknown schema")
-        return
-    if data.get("catalog_generation") != current_generation:
-        return
-    entries = data.get("entries")
-    if not isinstance(entries, dict):
-        return
-
-    loaded: OrderedDict[str, dict] = OrderedDict()
-    sizes: dict[str, int] = {}
-    total = 0
-    for key, entry in entries.items():
-        if not isinstance(key, str) or not isinstance(entry, dict):
-            continue
-        if not isinstance(entry.get("matches"), list):
-            continue
-        try:
-            size = _search_cache_entry_size(entry)
-        except (TypeError, ValueError):
-            continue
-        loaded[key] = entry
-        sizes[key] = size
-        total += size
-
-    # Enforce the bounds, evicting oldest entries first.
-    while loaded and (
-        len(loaded) > MAX_SEARCH_CACHE_ENTRIES or total > MAX_SEARCH_CACHE_BYTES
-    ):
-        evicted_key, _ = loaded.popitem(last=False)
-        total -= sizes.pop(evicted_key, 0)
-
-    SEARCH_CACHE = loaded
-    _SEARCH_CACHE_SIZES = sizes
-
-
-def _save_search_cache_to_disk(force: bool = False) -> None:
-    """
-    Persist the search cache atomically (mkstemp + rename, mode 0640),
-    WITHOUT holding SEARCH_CACHE_LOCK during the (potentially large)
-    write. Concurrent callers at worst overwrite each other with a
-    complete, self-consistent file.
-    """
-    global _SEARCH_CACHE_DIRTY, _SEARCH_CACHE_LAST_SAVE
-
-    with SEARCH_CACHE_LOCK:
-        if not _SEARCH_CACHE_DIRTY and not force:
-            return
-        entries = OrderedDict(SEARCH_CACHE)
-        generation = SEARCH_CACHE_GENERATION
-
-    try:
-        os.makedirs(CACHE_DIR, exist_ok=True)
-        fd, tmp_path = tempfile.mkstemp(
-            prefix=".search_cache.", suffix=".tmp", dir=CACHE_DIR
-        )
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                # One json.dumps per entry: about 3x faster than json.dump
-                # (which uses the slow streaming encoder), while encoding
-                # the whole cache as one string would need ~250 MB extra
-                # memory at the size cap.
-                f.write(
-                    f'{{"schema": {SEARCH_CACHE_SCHEMA}, '
-                    f'"catalog_generation": {json.dumps(generation)}, "entries": {{'
-                )
-                sep = ""
-                for key, entry in entries.items():
-                    f.write(
-                        f"{sep}{json.dumps(key)}: "
-                        f"{json.dumps(entry, ensure_ascii=False)}"
-                    )
-                    sep = ","
-                f.write("}}")
-            os.chmod(tmp_path, 0o640)
-            os.replace(tmp_path, SEARCH_CACHE_PATH)
-        except BaseException:
-            try:
-                os.remove(tmp_path)
-            except OSError:
-                pass
-            raise
-    except Exception as e:
-        logger.warning("Failed to save search cache: %s", e)
-        return
-
-    _SEARCH_CACHE_DIRTY = False
-    _SEARCH_CACHE_LAST_SAVE = time.monotonic()
-
-
-def run_search_with_persistent_cache(
-    pattern: str,
-    max_matches: int,
-) -> tuple[list[dict], bool]:
-    """
-    Synchronous helper for use via asyncio.to_thread.
-
-    - Uses a process-wide, size-bounded cache persisted to disk atomically.
-    - Cache is invalidated whenever the INPX files change (size/mtime).
-    - Falls back to search_in_inpx_records(...) on cache miss.
-    """
-    global _SEARCH_CACHE_DIRTY
-
-    cache_key = _search_cache_key(pattern, max_matches)
-
-    # --- fast path: generation check + cache lookup under lock ---
-    with SEARCH_CACHE_LOCK:
-        current_gen = _get_catalog_generation_for_search_cache()
-
-        if SEARCH_CACHE_GENERATION != current_gen:
-            _load_search_cache_from_disk(current_gen)
-
-        entry = SEARCH_CACHE.get(cache_key)
-        if isinstance(entry, dict):
-            matches = entry.get("matches")
-            truncated = bool(entry.get("truncated", False))
-            if isinstance(matches, list):
-                return matches, truncated
-
-    # --- cache miss: run real search WITHOUT holding the lock ---
-    matches, truncated = search_in_inpx_records(pattern, max_matches)
-
-    entry = {
-        "matches": matches,
-        "truncated": truncated,
-    }
-
-    # --- store result back under lock ---
-    with SEARCH_CACHE_LOCK:
-        # Generation might have changed while we were searching; in that
-        # case drop our (possibly stale) result instead of caching it.
-        current_gen2 = _get_catalog_generation_for_search_cache()
-        if SEARCH_CACHE_GENERATION != current_gen2:
-            _load_search_cache_from_disk(current_gen2)
-        else:
-            _store_search_cache_entry_locked(
-                cache_key, entry, _search_cache_entry_size(entry)
-            )
-            _SEARCH_CACHE_DIRTY = True
-
-    # --- persist (throttled), outside the lock ---
-    if (
-        time.monotonic() - _SEARCH_CACHE_LAST_SAVE
-        >= SEARCH_CACHE_MIN_SAVE_INTERVAL_SECONDS
-    ):
-        _save_search_cache_to_disk()
 
     return matches, truncated
 
@@ -899,14 +600,14 @@ async def _send_html_chunk(message, text_html: str) -> None:
     somehow over Telegram's hard limit (a bug elsewhere), fall back to
     plain text instead of corrupting entities/tags.
     """
-    if len(text_html) > TELEGRAM_HARD_LIMIT:
+    if len(text_html) > TELEGRAM_MAX_MESSAGE_LEN:
         logger.error(
             "HTML chunk unexpectedly over hard limit (%d chars); sending as plain text",
             len(text_html),
         )
         text = html.unescape(text_html)
-        if len(text) > TELEGRAM_HARD_LIMIT:
-            text = text[: TELEGRAM_HARD_LIMIT - 1]
+        if len(text) > TELEGRAM_MAX_MESSAGE_LEN:
+            text = text[: TELEGRAM_MAX_MESSAGE_LEN - 1]
         await message.reply_text(text, disable_web_page_preview=True)
         return
     await message.reply_text(
@@ -948,9 +649,6 @@ async def send_matches_list(
     header_prefix: str = "Multiple matches",
 ) -> None:
     total_matches = len(matches)
-    if total_matches == 0:
-        await message.reply_text("not found")
-        return
 
     # Per-line HTML budget: leaves room for the continuation prefix and
     # for the link markup, so that no message can exceed Telegram's limits
@@ -1143,13 +841,10 @@ async def check_inpx(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         await message.reply_text("Использование: /find <ключевые слова>")
         return
 
-    pattern = " ".join(args).strip()
-    if not pattern:
-        await message.reply_text("Необходимо указать ключевые слова.")
-        return
+    pattern = " ".join(args)
 
     # Negative-only queries ("just -something") would match nearly the
-    # whole catalog and poison the persistent search cache.
+    # whole catalog.
     positive_tokens, _negative_tokens = inpx_common.tokenize_query(pattern)
     if not positive_tokens:
         await message.reply_text(
@@ -1160,12 +855,17 @@ async def check_inpx(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         )
         return
 
+    # E.g. the library disk is not mounted: that is not "не найдено".
+    if not any(os.path.isfile(p) for p in INPX_FILES):
+        await message.reply_text("Каталог недоступен. Попробуйте позже.")
+        return
+
     await message.reply_text(
         f"⌛ Ищу: {pattern}\n"
     )
 
     matches, truncated = await asyncio.to_thread(
-        run_search_with_persistent_cache,
+        search_in_inpx_records,
         pattern,
         MAX_MATCH_COLLECT,
     )
@@ -1453,14 +1153,7 @@ async def info_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
     match = matches[index - 1]
 
-    # Get fields from INPX
-    fields = match.get("fields")
-    if not fields:
-        # Shouldn't happen after we changed parse_inpx_record, but be defensive
-        await message.reply_text(
-            "Метаданные отсутствуют в INPX-каталоге"
-        )
-        return
+    fields = match["fields"]
 
     # Compute size in background (extraction is I/O heavy)
     size_bytes = await asyncio.to_thread(get_book_size_for_match, match)
@@ -1774,14 +1467,6 @@ async def post_init(application: Application) -> None:
     BOT_USERNAME = me.username
 
 
-async def post_shutdown(application: Application) -> None:
-    # Best-effort final persist of the search cache.
-    try:
-        await asyncio.to_thread(_save_search_cache_to_disk, True)
-    except Exception as e:
-        logger.warning("Failed to persist search cache on shutdown: %s", e)
-
-
 def main() -> None:
     load_config()
 
@@ -1791,7 +1476,6 @@ def main() -> None:
         # One slow search/conversion/upload must not block other users.
         .concurrent_updates(True)
         .post_init(post_init)
-        .post_shutdown(post_shutdown)
         .build()
     )
 

@@ -45,7 +45,7 @@ logger = logging.getLogger("catalog_generator")
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CACHE_DIR = os.path.join(BASE_DIR, "cache")
 CATALOG_META_PATH = os.path.join(CACHE_DIR, "catalog_meta.json")
-CATALOG_VERSION = 1  # bump if CSV schema changes
+CATALOG_VERSION = 2  # bump if CSV schema changes
 
 
 # --- INPX signatures / metadata ---
@@ -134,12 +134,12 @@ def catalog_cache_is_valid(current_sigs: List[Dict[str, Any]]) -> bool:
         if prev_map.get(path) != sig:
             return False
 
-    # Optional: require at least some parts info
     parts = meta.get("parts")
     if not isinstance(parts, list) or not parts:
         return False
 
-    return True
+    # The part files must still be there (e.g. after a cache cleanup).
+    return all(os.path.isfile(os.path.join(CACHE_DIR, str(p))) for p in parts)
 
 
 def cleanup_old_parts(current_parts: List[str]) -> None:
@@ -271,17 +271,6 @@ def generate_catalog_parts(
 
     def start_new_part():
         nonlocal part_index, rows_in_part, csv_file, writer, counting_writer, tmp_csv_path
-        # Close/remove leftover temp from previous part
-        if csv_file:
-            csv_file.close()
-            csv_file = None
-        if tmp_csv_path:
-            try:
-                os.remove(tmp_csv_path)
-            except OSError:
-                pass
-            tmp_csv_path = None
-
         fd, tmp_csv_local = tempfile.mkstemp(suffix=f"-part{part_index:02d}.csv")
         os.close(fd)
         csv_file_local = open(tmp_csv_local, "w", encoding="utf-8", newline="")
@@ -355,6 +344,9 @@ def generate_catalog_parts(
                 continue
 
             logger.info("Processing INPX: %s", inpx_path)
+            # Folder and file name only: the CSV goes to users, who need to
+            # tell libraries apart but not to see the server's full paths.
+            source_name = "/".join(inpx_path.split(os.sep)[-2:])
 
             # Skip deleted records exactly like the bot's search does.
             del_index = inpx_common.find_field_index(
@@ -379,7 +371,7 @@ def generate_catalog_parts(
                 elif len(row_fields) > max_fields:
                     row_fields = row_fields[:max_fields]
 
-                meta = [inpx_path, inner_name]
+                meta = [source_name, inner_name]
                 writer.writerow(row_fields + meta)
                 rows_in_part += 1
                 total_records += 1

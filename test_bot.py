@@ -1,4 +1,5 @@
 """Run with: python3 -m unittest (needs python-telegram-bot installed)"""
+import functools
 import os
 import tempfile
 import unittest
@@ -7,6 +8,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 import bot
+from telegram.constants import ParseMode
 
 
 def record(title, deleted="0", folder=None):
@@ -52,7 +54,7 @@ class BareFind(unittest.IsolatedAsyncioTestCase):
     async def test_find_without_words_shows_usage_and_does_not_search(self):
         update = fake_update("/find")
         with mock.patch.object(
-            bot, "run_search_with_persistent_cache", side_effect=AssertionError
+            bot, "search_in_inpx_records", side_effect=AssertionError
         ):
             await bot.check_inpx(update, SimpleNamespace(args=[]))
         self.assertIn(
@@ -61,19 +63,30 @@ class BareFind(unittest.IsolatedAsyncioTestCase):
         )
 
 
+class LibraryGone(unittest.IsolatedAsyncioTestCase):
+    async def test_missing_library_is_not_reported_as_book_not_found(self):
+        update = fake_update("lem")
+        with mock.patch.object(bot, "INPX_FILES", ["/nonexistent/lib.inpx"]), mock.patch.object(
+            bot, "search_in_inpx_records", side_effect=AssertionError
+        ):
+            await bot.check_inpx(update, SimpleNamespace(args=None))
+        self.assertIn("недоступен", update.effective_message.reply_text.await_args[0][0])
+
+
+class Caption(unittest.TestCase):
+    def test_longest_caption_fits_telegram_limit(self):
+        huge = {"author": "А" * 5000, "title": "Б" * 5000, "ext": "x" * 5000}
+        caption = bot.build_safe_caption("найдено (конвертировано в ABCDEFGHIJKL)", huge)
+        self.assertLessEqual(len(caption), 1024)
+        self.assertIn("author: ААА", caption)
+
+
 class Search(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()
         self.addCleanup(self.dir.cleanup)
         self.inpx = os.path.join(self.dir.name, "lib.inpx")
-        cache = os.path.join(self.dir.name, "cache")
-        patcher = mock.patch.multiple(
-            bot,
-            INPX_FILES=[self.inpx],
-            CACHE_DIR=cache,
-            SEARCH_CACHE_PATH=os.path.join(cache, "search_cache.json"),
-            SEARCH_CACHE_GENERATION=None,
-        )
+        patcher = mock.patch.object(bot, "INPX_FILES", [self.inpx])
         patcher.start()
         self.addCleanup(patcher.stop)
 
@@ -102,27 +115,6 @@ class Search(unittest.TestCase):
         matches, _ = bot.search_in_inpx_records("solaris")
         self.assertEqual(matches[0]["container_relpath"], "arch.zip")
 
-    def test_cached_search_is_dropped_when_inpx_changes(self):
-        self.write_inpx({"a.inp": record("Solaris")})
-        first, _ = bot.run_search_with_persistent_cache("lem", 100)
-        self.write_inpx({"a.inp": record("Solaris") + record("Eden")})
-        second, _ = bot.run_search_with_persistent_cache("lem", 100)
-        self.assertEqual((len(first), len(second)), (1, 2))
-
-    def test_saved_search_cache_loads_back(self):
-        self.write_inpx({"a.inp": record('Solaris "quoted" Солярис')})
-        found, _ = bot.run_search_with_persistent_cache("lem", 100)
-        bot.run_search_with_persistent_cache("nothing-matches", 100)
-        bot._save_search_cache_to_disk(force=True)
-        saved, generation = dict(bot.SEARCH_CACHE), bot.SEARCH_CACHE_GENERATION
-        self.assertEqual(len(saved), 2)
-
-        bot._load_search_cache_from_disk(generation)  # as after a restart
-        self.assertEqual(dict(bot.SEARCH_CACHE), saved)
-        with mock.patch.object(bot, "search_in_inpx_records", side_effect=AssertionError):
-            again, _ = bot.run_search_with_persistent_cache("lem", 100)
-        self.assertEqual(again, found)
-
 
 class TooBig(unittest.IsolatedAsyncioTestCase):
     async def test_oversized_original_is_refused_before_extraction(self):
@@ -134,6 +126,100 @@ class TooBig(unittest.IsolatedAsyncioTestCase):
         ), mock.patch.object(bot, "extract_book_for_match", side_effect=AssertionError):
             await bot.pickfmt(update, SimpleNamespace(args=["1"]))
         self.assertIn("80.00 MB", update.effective_message.reply_text.await_args[0][0])
+
+
+class Access(unittest.IsolatedAsyncioTestCase):
+    async def press_show_all(self, allowed_ids):
+        query = SimpleNamespace(
+            from_user=SimpleNamespace(id=1),
+            data="show_all_results:aaaaaaaa",
+            message=SimpleNamespace(reply_text=mock.AsyncMock()),
+            answer=mock.AsyncMock(),
+        )
+        update = SimpleNamespace(
+            callback_query=query,
+            effective_chat=SimpleNamespace(id=1),
+            effective_user=SimpleNamespace(id=1),
+        )
+        with mock.patch.object(bot, "ALLOWED_USER_IDS", allowed_ids), mock.patch.object(
+            bot, "send_matches_list", mock.AsyncMock()
+        ) as send:
+            await bot.show_all_results_callback(update, None)
+        return send, query
+
+    async def test_only_allowed_users_can_press_show_all(self):
+        bot.MATCH_CACHE[(1, 1)] = ([{"title": "x"}], False, "aaaaaaaa")
+        self.addCleanup(bot.MATCH_CACHE.clear)
+
+        send, query = await self.press_show_all({2})  # user 1 is an outsider
+        send.assert_not_awaited()
+        query.message.reply_text.assert_not_awaited()
+
+        send, _ = await self.press_show_all({1})
+        send.assert_awaited_once()
+
+
+class Extract(unittest.TestCase):
+    BOOK = b"hello book!"  # 11 bytes
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        lib = os.path.join(self.dir.name, "lib")
+        self.tmp = os.path.join(self.dir.name, "tmp")
+        os.makedirs(lib)
+        os.makedirs(self.tmp)
+        with zipfile.ZipFile(os.path.join(lib, "arch.zip"), "w") as zf:
+            zf.writestr("100.fb2", self.BOOK)
+        self.match = {
+            "inpx_path": os.path.join(lib, "lib.inpx"),
+            "container_relpath": "arch.zip",
+            "inner_book_name": "100.fb2",
+            "index_inner_name": "a.inp",
+        }
+        patcher = mock.patch.object(tempfile, "tempdir", self.tmp)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_book_comes_out_intact(self):
+        self.assertEqual(bot.get_book_size_for_match(self.match), len(self.BOOK))
+        path, name = bot.extract_book_for_match(self.match)
+        self.assertEqual(name, "100.fb2")
+        with open(path, "rb") as f:
+            self.assertEqual(f.read(), self.BOOK)
+
+    def test_book_over_the_cap_is_refused_and_leaves_no_temp_file(self):
+        capped = functools.partial(bot.inpx_common.copy_member_stream, cap=10)
+        with mock.patch.object(bot.inpx_common, "copy_member_stream", capped):
+            with self.assertLogs(bot.logger, "WARNING"):
+                self.assertEqual(bot.extract_book_for_match(self.match), (None, None))
+        self.assertEqual(os.listdir(self.tmp), [])
+
+
+class ResultList(unittest.IsolatedAsyncioTestCase):
+    async def test_every_message_fits_and_no_result_is_lost(self):
+        nasty = "<&'\">"  # each character grows when HTML-escaped
+        matches = [
+            {"author": nasty * 5, "title": nasty * (1 + i % 40), "ext": "fb2"}
+            for i in range(199)
+        ]
+        matches.append({"author": "A", "title": "'" * 9000, "ext": "fb2"})
+        message = SimpleNamespace(reply_text=mock.AsyncMock())
+
+        with mock.patch.multiple(
+            bot, BOT_USERNAME="testbot", SEARCH_RESULTS_MESSAGE_DELAY_SECONDS=0
+        ):
+            await bot.send_matches_list(message, matches, False, "aaaaaaaa")
+
+        calls = message.reply_text.await_args_list
+        self.assertGreater(len(calls), 1)
+        for call in calls:
+            self.assertLessEqual(len(call.args[0]), bot.TELEGRAM_MAX_MESSAGE_LEN)
+            # plain text here would mean the over-limit fallback fired
+            self.assertEqual(call.kwargs.get("parse_mode"), ParseMode.HTML)
+        everything = "".join(call.args[0] for call in calls)
+        for idx in range(1, 201):
+            self.assertIn(f">{idx})</a>", everything)
 
 
 class Dedupe(unittest.TestCase):

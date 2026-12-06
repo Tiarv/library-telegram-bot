@@ -16,10 +16,6 @@ ExecStart=/home/library/venv/bin/python /home/library/library-telegram-bot.git/b
 
 ProtectSystem=strict
 ProtectHome=read-only
-# NOTE: must match the bot's cache dir, which is derived from the location
-# of bot.py itself (<repo>/cache), otherwise the search cache can never
-# be persisted (silent EROFS failures on every search).
-ReadWritePaths=/home/library/library-telegram-bot.git/cache
 NoNewPrivileges=yes
 CapabilityBoundingSet=
 AmbientCapabilities=

@@ -1,4 +1,6 @@
 """Run with: python3 -m unittest"""
+import csv
+import io
 import os
 import tempfile
 import unittest
@@ -7,42 +9,82 @@ from unittest import mock
 
 import generate_catalog as gc
 
-RECORD = "\x04".join(
-    ["Lem", "sf", "Solaris", "", "", "100", "1", "100", "0", "fb2", "2020-01-01",
-     "", "fb2-000001-000200.zip", "ru"]
-) + "\r\n"
+
+def record(title, deleted="0"):
+    return "\x04".join(
+        ["Lem", "sf", title, "", "", "100", "1", "100", deleted, "fb2", "2020-01-01",
+         "", "fb2-000001-000200.zip", "ru"]
+    ) + "\r\n"
 
 
-class FailedRunKeepsOldCatalog(unittest.TestCase):
+class Generator(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.cache = os.path.join(tmp.name, "cache")
+        self.inpx = os.path.join(tmp.name, "lib.inpx")
+        with open(os.path.join(tmp.name, "bot.conf"), "w") as f:
+            f.write(f"[bot]\ninpx_files = {self.inpx}\n")
+        patcher = mock.patch.multiple(
+            gc,
+            BASE_DIR=tmp.name,
+            CACHE_DIR=self.cache,
+            CATALOG_META_PATH=os.path.join(self.cache, "catalog_meta.json"),
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def write_inpx(self, name, text, mode="w"):
+        with zipfile.ZipFile(self.inpx, mode) as zf:
+            zf.writestr(name, text)
+
     def test_failed_run_keeps_old_catalog(self):
-        with tempfile.TemporaryDirectory() as base:
-            cache = os.path.join(base, "cache")
-            inpx = os.path.join(base, "lib.inpx")
-            with zipfile.ZipFile(inpx, "w") as zf:
-                zf.writestr("a.inp", RECORD)
-            with open(os.path.join(base, "bot.conf"), "w") as f:
-                f.write(f"[bot]\ninpx_files = {inpx}\n")
+        self.write_inpx("a.inp", record("Solaris"))
+        gc.main()
+        good = sorted(os.listdir(self.cache))
+        self.assertEqual(len(good), 2)  # one part + metadata
 
-            with mock.patch.multiple(
-                gc,
-                BASE_DIR=base,
-                CACHE_DIR=cache,
-                CATALOG_META_PATH=os.path.join(cache, "catalog_meta.json"),
-            ):
+        # The library changes, and the next run cannot write its part.
+        self.write_inpx("b.inp", record("Eden"), mode="a")
+        with mock.patch.object(gc.os, "replace", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
                 gc.main()
-                good = sorted(os.listdir(cache))
-                self.assertEqual(len(good), 2)  # one part + metadata
 
-                # The library changes, and the next run cannot write its part.
-                with zipfile.ZipFile(inpx, "a") as zf:
-                    zf.writestr("b.inp", RECORD)
-                with mock.patch.object(gc.os, "replace", side_effect=OSError("disk full")):
-                    with self.assertRaises(OSError):
-                        gc.main()
+        # Old catalog untouched, nothing left behind by the failed run.
+        self.assertEqual(sorted(os.listdir(self.cache)), good)
+        self.assertEqual(gc.load_catalog_meta()["parts"], [good[0]])
 
-                # Old catalog untouched, nothing left behind by the failed run.
-                self.assertEqual(sorted(os.listdir(cache)), good)
-                self.assertEqual(gc.load_catalog_meta()["parts"], [good[0]])
+    def test_missing_part_file_is_regenerated(self):
+        self.write_inpx("a.inp", record("Solaris"))
+        gc.main()
+        part = gc.load_catalog_meta()["parts"][0]
+        os.remove(os.path.join(self.cache, part))  # e.g. a cache cleanup
+
+        gc.main()  # the INPX did not change, the catalog must still come back
+        for name in gc.load_catalog_meta()["parts"]:
+            self.assertTrue(os.path.isfile(os.path.join(self.cache, name)))
+
+    def test_catalog_is_split_and_skips_deleted_records(self):
+        self.write_inpx(
+            "a.inp",
+            record("One") + record("Two") + record("Gone", deleted="1")
+            + record("Three") + record("Four"),
+        )
+        with mock.patch.object(gc, "ROWS_PER_PART", 2):
+            gc.main()
+
+        titles = []
+        for name in gc.load_catalog_meta()["parts"]:
+            with zipfile.ZipFile(os.path.join(self.cache, name)) as zf:
+                text = zf.read(zf.namelist()[0]).decode("utf-8")
+            rows = list(csv.reader(io.StringIO(text)))
+            self.assertEqual(rows[0][-2:], ["source_inpx", "index_inner_name"])
+            for row in rows[1:]:  # folder and file name, not the full path
+                self.assertEqual(
+                    row[-2:], ["/".join(self.inpx.split(os.sep)[-2:]), "a.inp"]
+                )
+            titles.append([row[2] for row in rows[1:]])
+        self.assertEqual(titles, [["One", "Two"], ["Three", "Four"]])
 
 
 if __name__ == "__main__":

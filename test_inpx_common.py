@@ -126,6 +126,18 @@ class IterInpxLines(unittest.TestCase):
             [("a.inp", 1, "one\r\n"), ("a.inp", 3, "два\r\n"), ("b.inp", 1, "три\r\n")],
         )
 
+    def test_failed_structure_info_read_is_not_remembered(self):
+        with open(self.inpx, "rb") as f:
+            good = f.read()
+        with open(self.inpx, "wb") as f:  # half-copied catalog
+            f.write(good[:40])
+        with self.assertLogs(ic.logger, "WARNING"):
+            self.assertIsNone(ic.read_inpx_field_names(self.inpx))
+        with open(self.inpx, "wb") as f:  # copy finished
+            f.write(good)
+        self.assertEqual(ic.read_inpx_field_names(self.inpx), ["AUTHOR", "GENRE", "TITLE", ""])
+        self.assertEqual(ic.find_field_index(self.inpx, "TITLE", None), 2)
+
     def test_unreadable_index_file_fails_or_is_skipped(self):
         real_open = zipfile.ZipFile.open
 

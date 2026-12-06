@@ -16,7 +16,6 @@ from __future__ import annotations
 import configparser
 import logging
 import os
-import threading
 import zipfile
 
 logger = logging.getLogger(__name__)
@@ -250,32 +249,7 @@ def resolve_container_path(inpx_path: str, relpath: str) -> str | None:
     return None
 
 
-# --- structure.info handling (cached, thread-safe) ---
-
-_FIELD_NAMES_CACHE: dict[str, list[str] | None] = {}
-_FIELD_NAMES_LOCK = threading.Lock()
-_CACHE_MISS = object()
-
-
-def read_inpx_field_names(inpx_path: str) -> list[str] | None:
-    """
-    Return the field names from structure.info, positionally.
-
-    Empty positions are preserved as "" so callers can map fields to
-    positions correctly (dropping them would shift every following
-    column). Returns None if structure.info is missing or unusable.
-    The result (including None) is cached per INPX file.
-    """
-    with _FIELD_NAMES_LOCK:
-        cached = _FIELD_NAMES_CACHE.get(inpx_path, _CACHE_MISS)
-        if cached is not _CACHE_MISS:
-            return cached
-
-    names = _read_inpx_field_names_uncached(inpx_path)
-
-    with _FIELD_NAMES_LOCK:
-        _FIELD_NAMES_CACHE[inpx_path] = names
-    return names
+# --- structure.info handling ---
 
 
 def find_field_index(inpx_path: str, field: str, default: int | None) -> int | None:
@@ -304,7 +278,17 @@ def _find_structure_info_name(names) -> str | None:
     return None
 
 
-def _read_inpx_field_names_uncached(inpx_path: str) -> list[str] | None:
+def read_inpx_field_names(inpx_path: str) -> list[str] | None:
+    """
+    Return the field names from structure.info, positionally.
+
+    Empty positions are preserved as "" so callers can map fields to
+    positions correctly (dropping them would shift every following
+    column). Returns None if structure.info is missing or unusable.
+
+    Not cached on purpose: the INPX can be replaced while the bot runs,
+    and a failed read must not stick until restart.
+    """
     try:
         with zipfile.ZipFile(inpx_path, "r") as zf:
             struct_name = _find_structure_info_name(zf.namelist())

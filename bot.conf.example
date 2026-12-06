@@ -1,7 +1,8 @@
 [bot]
 
 # telegram bot token
-# WARNING: the real bot.conf holds your bot token - never commit or share it
+# This is a template: copy it to bot.conf (ignored by git) and put the
+# real token there. Never commit or share the real token.
 token = 1111111111:XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX
 
 # telegram users id that is allowed to interact with the bot
@@ -15,8 +16,4 @@ inpx_files =
 max_match_collect = 9999
 max_match_display = 9999
 check_confirm_threshold = 20
-# allowed range: 500 .. 4096 (Telegram's hard limit)
-telegram_max_message_len = 4096
-# allowed range: 200 .. 1024 (Telegram's hard limit for captions)
-max_caption_len = 1024
 search_results_message_delay_seconds = 2.0
