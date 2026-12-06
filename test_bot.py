@@ -455,6 +455,39 @@ class OnlyBooksOnDiskAreIndexed(unittest.TestCase):
         self.assertTrue(any("broken.zip" in line and "not a readable zip" in line for line in logs.output))
 
 
+class OneRecordPerFile(unittest.TestCase):
+    def build_and_search(self, flibusta_has_files):
+        with tempfile.TemporaryDirectory() as tmp:
+            catalogs = []
+            for name, records in [
+                ("flibusta", record("Solaris") + record("Eden")),
+                # the same two files, plus Eden in a different version (another size)
+                ("librusec", record("Solaris") + record("Eden")
+                 + record("Eden").replace("\x04100\x041\x04", "\x04101\x042\x04", 1)),
+            ]:
+                os.makedirs(os.path.join(tmp, name))
+                inpx = os.path.join(tmp, name, "lib.inpx")
+                with zipfile.ZipFile(inpx, "w") as zf:
+                    zf.writestr("a.inp", records)
+                if name == "librusec" or flibusta_has_files:
+                    add_book_files(inpx)
+                catalogs.append(inpx)
+            index = os.path.join(tmp, "search.db")
+            bot.search_index.build(index, catalogs, inpx_common.get_inpx_signatures(catalogs))
+            found, _ = bot.search_index.search(index, catalogs, ["lem"], [], 100)
+        return sorted((m["title"], os.path.basename(os.path.dirname(m["inpx_path"])),
+                       m["fields"][6]) for m in found)
+
+    def test_the_first_catalogs_copy_is_kept(self):
+        self.assertEqual(self.build_and_search(flibusta_has_files=True), [
+            ("Eden", "flibusta", "1"), ("Eden", "librusec", "2"),  # other version stays
+            ("Solaris", "flibusta", "1")])
+
+    def test_a_copy_without_its_file_never_hides_one_with_it(self):
+        self.assertEqual(self.build_and_search(flibusta_has_files=False), [
+            ("Eden", "librusec", "1"), ("Eden", "librusec", "2"), ("Solaris", "librusec", "1")])
+
+
 class BooksTakenOffTheSite(unittest.TestCase):
     def test_replaced_in_any_catalog_stays_hidden_withdrawn_is_marked(self):
         with tempfile.TemporaryDirectory() as tmp:

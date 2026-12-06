@@ -11,7 +11,10 @@ lines exactly like the scan checks them.
 Only records whose book file is on disk and readable (the way /get finds
 it) are indexed. Deleted records are left out when another, undeleted
 record has the same author and title (a replaced version), and indexed
-as "withdrawn" otherwise: taken off the library's site, file still here. The index remembers every container's size and mtime, so
+as "withdrawn" otherwise: taken off the library's site, file still here.
+The same file in several catalogs (same author, title, format and size:
+Flibusta was forked from Lib.rus.ec, and a library can come as several
+INPX files) is indexed once, from the first catalog whose copy is on disk. The index remembers every container's size and mtime, so
 the nightly job rebuilds it when an archive appears, changes or vanishes,
 not only when a catalog does.
 """
@@ -30,8 +33,9 @@ import inpx_common
 logger = logging.getLogger(__name__)
 
 # Bump when the schema or what gets indexed changes (2: no default FOLDER,
-# 3: only records whose book file is on disk, 4: books taken off the site).
-INDEX_VERSION = 4
+# 3: only records whose book file is on disk, 4: books taken off the site,
+# 5: one record per file across catalogs).
+INDEX_VERSION = 5
 # The trigram tokenizer cannot look up shorter strings.
 MIN_INDEXED_LEN = 3
 _TMP_PREFIX, _TMP_SUFFIX = ".search-", ".db.tmp"
@@ -141,7 +145,9 @@ def build(
                 );
                 """
             )
-            rowid = left_out = replaced = withdrawn = 0
+            rowid = left_out = replaced = withdrawn = same_file = 0
+            # (author, title, ext, size) of every record indexed so far, as hashes
+            indexed_files: set[int] = set()
             for src_id, inpx_path in enumerate(inpx_files):
                 # shortcut: a structure.info that fails to read while the rest
                 # of the INPX reads fine bakes the default positions in until
@@ -186,6 +192,15 @@ def build(
                     if not book_on_disk(rec):
                         left_out += 1
                         continue
+                    # Checked only now: a copy without its file must never hide one with it.
+                    size = rec["fields"][6].strip()  # SIZE, field 7 in every known layout
+                    if size:
+                        file_key = hash((rec["author"].casefold(), rec["title"].casefold(),
+                                         rec["ext"].casefold(), size))
+                        if file_key in indexed_files:
+                            same_file += 1
+                            continue
+                        indexed_files.add(file_key)
                     rowid += 1
                     withdrawn += deleted
                     batch.append((rowid, src_id, inner, line.rstrip("\r\n"), int(deleted)))
@@ -208,8 +223,9 @@ def build(
         tmp = None
         logger.info(
             "Search index built: %d records (%d of them taken off their library's site); "
-            "left out: %d replaced versions, %d without a book file on disk -> %s",
-            rowid, withdrawn, replaced, left_out, path,
+            "left out: %d replaced versions, %d without a book file on disk, "
+            "%d copies of a file already indexed -> %s",
+            rowid, withdrawn, replaced, left_out, same_file, path,
         )
     finally:
         if tmp:
