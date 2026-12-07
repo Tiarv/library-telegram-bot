@@ -17,7 +17,7 @@ as "withdrawn" otherwise: taken off the library's site, file still here.
 The same file in several catalogs (same author, title, format and size:
 Flibusta was forked from Lib.rus.ec, and a library can come as several
 INPX files) is indexed once, from the first catalog whose copy is on disk.
-The index remembers every container's size and mtime, so
+The index remembers every container's size and ctime, so
 the hourly job rebuilds it when an archive appears, changes or vanishes,
 not only when a catalog does.
 """
@@ -63,12 +63,14 @@ def _built_from(con: sqlite3.Connection) -> dict | None:
 
 
 def _container_sig(inpx_path: str, relpath: str) -> tuple[int, float]:
-    """(size, mtime) of a record's container, (-1, 0.0) when there is none."""
+    """(size, ctime) of a record's container, (-1, 0.0) when there is none.
+    ctime, not mtime: a chmod that makes an unreadable archive readable must
+    also trigger a rebuild."""
     real = inpx_common.resolve_container_path(inpx_path, relpath)
     if not real:
         return -1, 0.0
     st = os.stat(real)
-    return st.st_size, st.st_mtime
+    return st.st_size, st.st_ctime
 
 
 def is_current(path: str, sigs: list[dict]) -> bool:
@@ -86,8 +88,8 @@ def is_current(path: str, sigs: list[dict]) -> bool:
             if _built_from(con) != _state(sigs):
                 return False
             paths = dict(con.execute("SELECT id, path FROM src"))
-            for src, relpath, size, mtime in con.execute("SELECT * FROM container"):
-                if _container_sig(paths[src], relpath) != (size, mtime):
+            for src, relpath, size, ctime in con.execute("SELECT * FROM container"):
+                if _container_sig(paths[src], relpath) != (size, ctime):
                     logger.info("Container %s changed since the index was built", relpath)
                     return False
             return True
@@ -138,7 +140,7 @@ def build(path: str, inpx_files: list[str], sigs: list[dict]) -> None:
                 CREATE TABLE rec(id INTEGER PRIMARY KEY, src INTEGER, inner TEXT, line TEXT,
                                  withdrawn INTEGER);
                 -- size -1: no such file when the index was built
-                CREATE TABLE container(src INTEGER, relpath TEXT, size INTEGER, mtime REAL);
+                CREATE TABLE container(src INTEGER, relpath TEXT, size INTEGER, ctime REAL);
                 CREATE VIRTUAL TABLE fts USING fts5(
                     lc, tokenize = 'trigram case_sensitive 1', content = '', detail = full
                 );
@@ -253,8 +255,10 @@ def build(path: str, inpx_files: list[str], sigs: list[dict]) -> None:
 def _container_members(inpx_path: str, relpath: str) -> tuple[set, set] | None:
     """
     The member names (whole and basenames) of a record's container, or None
-    when it is missing or not a readable zip. Other read errors propagate:
-    a passing I/O hiccup must fail the build, not drop a whole archive.
+    when it is missing, not a readable zip, or not readable by this user (a
+    lasting state: failing on it would stop every later build). Other read
+    errors propagate: a passing I/O hiccup must fail the build, not drop a
+    whole archive.
     """
     real = inpx_common.resolve_container_path(inpx_path, relpath)
     if not real:
@@ -264,7 +268,7 @@ def _container_members(inpx_path: str, relpath: str) -> tuple[set, set] | None:
     try:
         with inpx_common.open_container(real) as zf:
             names = zf.namelist()
-    except zipfile.BadZipFile as e:
+    except (zipfile.BadZipFile, PermissionError) as e:
         logger.warning("Container %s is not a readable zip (%s): its records are left out",
                        real, e)
         return None

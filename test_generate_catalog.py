@@ -278,6 +278,22 @@ class Generator(unittest.TestCase):
         gc.main()  # the archive changed and lost the book
         self.assertEqual(self.indexed_titles(), ["Solaris"])
 
+    @unittest.skipIf(os.geteuid() == 0, "root reads files of any mode")
+    def test_unreadable_archive_is_left_out_and_indexed_once_readable(self):
+        self.write_inpx("a.inp", record("Solaris"))
+        self.write_inpx("b.inp", record("Eden"), mode="a")
+        add_book_files(self.inpx)
+        b_zip = os.path.join(os.path.dirname(self.inpx), "b.zip")
+        os.chmod(b_zip, 0)
+        self.addCleanup(os.chmod, b_zip, 0o644)
+        with self.assertLogs("search_index", "WARNING"):
+            gc.main()  # finishes: the other archives are still indexed
+        self.assertEqual(self.indexed_titles(), ["Solaris"])
+
+        os.chmod(b_zip, 0o644)  # changes ctime only
+        gc.main()
+        self.assertEqual(self.indexed_titles(), ["Solaris", "Eden"])
+
     def test_failed_build_keeps_the_old_index_and_retries_next_run(self):
         self.write_inpx("a.inp", record("Solaris"))
         add_book_files(self.inpx)
