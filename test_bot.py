@@ -67,7 +67,7 @@ class DeepLinks(unittest.IsolatedAsyncioTestCase):
         with mock.patch.object(bot, "pickfmt", mock.AsyncMock()) as pickfmt:
             await bot.start(update, SimpleNamespace(args=["get_bbbbbbbb_1"]))
         pickfmt.assert_not_awaited()
-        self.assertIn("старого поиска", update.effective_message.reply_text.await_args[0][0])
+        self.assertIn("older search", update.effective_message.reply_text.await_args[0][0])
 
     async def test_link_from_current_search_works(self):
         update = fake_update("/start get_aaaaaaaa_1")
@@ -83,7 +83,7 @@ class DeepLinks(unittest.IsolatedAsyncioTestCase):
             await bot.start(update, SimpleNamespace(args=["get_zzzzzzzz_1"]))
         pickfmt.assert_not_awaited()
         self.assertIn(
-            "Неверный параметр ссылки",
+            "Invalid link parameter",
             update.effective_message.reply_text.await_args[0][0],
         )
 
@@ -117,7 +117,7 @@ class LibraryGone(unittest.IsolatedAsyncioTestCase):
             bot, "search_in_inpx_records", side_effect=AssertionError
         ):
             await bot.check_inpx(update, SimpleNamespace(args=None))
-        self.assertIn("недоступен", update.effective_message.reply_text.await_args[0][0])
+        self.assertIn("unavailable", update.effective_message.reply_text.await_args[0][0])
 
     async def test_partially_missing_catalog_searches_the_rest_with_a_warning(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -132,7 +132,7 @@ class LibraryGone(unittest.IsolatedAsyncioTestCase):
         search.assert_called_once()
         first_reply = update.effective_message.reply_text.await_args_list[0].args[0]
         self.assertIn("lib.inpx", first_reply)
-        self.assertIn("Ищу", first_reply)
+        self.assertIn("Searching", first_reply)
 
     async def test_unreadable_catalog_is_not_reported_as_book_not_found(self):
         # e.g. the catalog file is being replaced on disk right now
@@ -145,7 +145,7 @@ class LibraryGone(unittest.IsolatedAsyncioTestCase):
                 bot, "search_in_inpx_records", side_effect=AssertionError
             ):
                 await bot.check_inpx(update, SimpleNamespace(args=None))
-        self.assertIn("недоступен", update.effective_message.reply_text.await_args[0][0])
+        self.assertIn("unavailable", update.effective_message.reply_text.await_args[0][0])
 
 
 class LongQuery(unittest.IsolatedAsyncioTestCase):
@@ -184,7 +184,7 @@ class Dump(unittest.IsolatedAsyncioTestCase):
             ):
                 await bot.export_cmd(update, None)
         update.effective_message.reply_document.assert_not_awaited()
-        self.assertIn("недоступен", update.effective_message.reply_text.await_args[0][0])
+        self.assertIn("unavailable", update.effective_message.reply_text.await_args[0][0])
 
     async def test_catalog_replaced_while_sending_is_still_sent_whole(self):
         with tempfile.TemporaryDirectory() as cache:
@@ -227,8 +227,8 @@ class Dump(unittest.IsolatedAsyncioTestCase):
                 await bot.export_cmd(update, None)
 
         header = update.effective_message.reply_text.await_args_list[0].args[0]
-        self.assertIn("неполный", header)
-        self.assertIn("1 из 2", header)
+        self.assertIn("incomplete", header)
+        self.assertIn("1 of 2", header)
         update.effective_message.reply_document.assert_awaited_once()
         self.assertEqual(
             update.effective_message.reply_document.await_args.kwargs["filename"],
@@ -542,7 +542,7 @@ class BooksTakenOffTheSite(unittest.TestCase):
         self.assertEqual([m["lib_id"] for m in matches], ["2", "1"])
         lines = asyncio.run(self._list_lines(matches))
         self.assertRegex(lines[0], r"\[ru <a href=.*>fb2</a>\]$")
-        self.assertRegex(lines[1], r"\[ru <a href=.*>fb2</a> · снята\]$")
+        self.assertRegex(lines[1], r"\[ru <a href=.*>fb2</a> · withdrawn\]$")
 
 
 class IndexFallback(unittest.TestCase):
@@ -621,8 +621,8 @@ class PartialSearchWarning(unittest.IsolatedAsyncioTestCase):
             ):
                 await bot.check_inpx(update, SimpleNamespace(args=None))
         replies = [c.args[0] for c in update.effective_message.reply_text.await_args_list]
-        self.assertTrue(any("неполными" in r and "lib.inpx" in r for r in replies))
-        self.assertEqual(replies[-1], "не найдено")
+        self.assertTrue(any("incomplete" in r and "lib.inpx" in r for r in replies))
+        self.assertEqual(replies[-1], "not found")
 
     async def test_catalog_missing_upfront_is_not_warned_about_twice(self):
         # The availability check already named it; the mid-scan warning
@@ -637,8 +637,8 @@ class PartialSearchWarning(unittest.IsolatedAsyncioTestCase):
             ):
                 await bot.check_inpx(update, SimpleNamespace(args=None))
         replies = [c.args[0] for c in update.effective_message.reply_text.await_args_list]
-        self.assertTrue(any("недоступна" in r for r in replies))
-        self.assertFalse(any("неполными" in r for r in replies))
+        self.assertTrue(any("unavailable" in r for r in replies))
+        self.assertFalse(any("incomplete" in r for r in replies))
 
 
 class ShowAllFlag(unittest.IsolatedAsyncioTestCase):
@@ -753,7 +753,7 @@ class Access(unittest.IsolatedAsyncioTestCase):
         send, query = await self.press_show_all({1}, button_id="bbbbbbbb")
         send.assert_not_awaited()
         self.assertIn(
-            "Результаты поиска недоступны",
+            "Search results are unavailable",
             query.message.reply_text.await_args[0][0],
         )
 
@@ -972,7 +972,7 @@ class ResultList(unittest.IsolatedAsyncioTestCase):
 
         texts, _, error = await self.send_short_list([TimedOut(), TimedOut(), None])
         self.assertIsInstance(error, TimedOut)
-        self.assertIn("оборван", texts[-1])  # the user is told
+        self.assertIn("cut off", texts[-1])  # the user is told
 
 
 class LongText(unittest.IsolatedAsyncioTestCase):
@@ -989,7 +989,7 @@ class LongText(unittest.IsolatedAsyncioTestCase):
         for i, call in enumerate(calls):
             chunk = call.args[0]
             self.assertLessEqual(len(chunk), bot.TELEGRAM_MAX_MESSAGE_LEN)
-            rejoined += chunk[len(bot.CONTINUATION_PREFIX):] if i else chunk
+            rejoined += chunk[len(bot.t("continuation")):] if i else chunk
         self.assertEqual(rejoined, text)
 
     async def test_failed_send_is_retried_once(self):
@@ -1013,7 +1013,7 @@ class LongText(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(TimedOut):
                 await bot.send_long_text(message, "поле: значение\n" * 900)
         texts = [call.args[0] for call in message.reply_text.await_args_list]
-        self.assertIn("оборван", texts[-1])
+        self.assertIn("cut off", texts[-1])
 
 
 class DisplayCap(unittest.IsolatedAsyncioTestCase):
@@ -1023,7 +1023,7 @@ class DisplayCap(unittest.IsolatedAsyncioTestCase):
         with mock.patch.object(bot, "MAX_MATCH_DISPLAY", 2):
             await bot.send_matches_list(message, matches, False, "aaaaaaaa", header_prefix="Matches")
         header = message.reply_text.await_args_list[0].args[0]
-        self.assertIn("Показаны только первые 2", header)
+        self.assertIn("Only the first 2", header)
 
 
 class Dedupe(unittest.TestCase):
@@ -1131,7 +1131,7 @@ class BusyConversion(unittest.IsolatedAsyncioTestCase):
                 await bot.pickfmt(update, SimpleNamespace(args=["1", "epub"]))
         finally:
             bot.CONVERT_LOCK.release()
-        self.assertIn("другая конвертация", update.effective_message.reply_text.await_args[0][0])
+        self.assertIn("Another conversion", update.effective_message.reply_text.await_args[0][0])
 
 
 class NotFoundForgetsOldResults(unittest.IsolatedAsyncioTestCase):
@@ -1216,7 +1216,7 @@ class Ask(unittest.IsolatedAsyncioTestCase):
         update = fake_update("/ask x")
         with mock.patch.object(bot, "LLM_CONFIG", None):
             await bot.ask_cmd(update, SimpleNamespace(args=["x"]))
-        self.assertIn("не настроен", update.effective_message.reply_text.await_args[0][0])
+        self.assertIn("not set up", update.effective_message.reply_text.await_args[0][0])
 
     async def test_answer_external_links_and_picked_records_are_sent(self):
         update = fake_update("/ask как Солярис")
@@ -1229,8 +1229,8 @@ class Ask(unittest.IsolatedAsyncioTestCase):
             await bot.ask_cmd(update, SimpleNamespace(args=["как", "Солярис"]))
         self.assertEqual(run.await_args[0][0], "как Солярис")
         self.assertEqual(send_text.await_args[0][1],
-                         "Вот\n\nСписок сокращён: показаны первые 1 из 3 подобранных записей."
-                         "\n\nВнешние источники (не проверены):\n• Free — https://f.test/")
+                         "Вот\n\nList shortened: showing the first 1 of 3 picked records."
+                         "\n\nExternal sources (not verified):\n• Free — https://f.test/")
         self.assertEqual(send_list.await_args[0][1], [{"title": "Солярис"}])
         self.assertEqual(bot.MATCH_CACHE[(1, 1)][0], [{"title": "Солярис"}])  # /get n works
         status.delete.assert_awaited()
@@ -1254,7 +1254,7 @@ class Ask(unittest.IsolatedAsyncioTestCase):
                 mock.patch.object(bot, "send_long_text"):
             await bot.ask_cmd(update, SimpleNamespace(args=["x"]))
         last = status.edit_text.await_args[0][0]
-        self.assertRegex(last, r"^🤔 Подбираю книги… \d+ с\n🔎 Ищу в каталоге: лем\n🔎 Ищу в каталоге: уир$")
+        self.assertRegex(last, r"^🤔 Picking books… \d+ s\n🔎 Ищу в каталоге: лем\n🔎 Ищу в каталоге: уир$")
         self.assertGreater(status.edit_text.await_count, 2)  # ticks between the steps
         message.reply_chat_action.assert_awaited_with(bot.ChatAction.TYPING)
         edits = status.edit_text.await_count
@@ -1267,7 +1267,7 @@ class Ask(unittest.IsolatedAsyncioTestCase):
         with mock.patch.object(bot, "ASK_BUSY", {(1, 1)}), \
                 mock.patch.object(bot.llm_search, "run", side_effect=AssertionError):
             await bot.ask_cmd(update, SimpleNamespace(args=["x"]))
-        self.assertIn("ещё выполняется", update.effective_message.reply_text.await_args[0][0])
+        self.assertIn("still running", update.effective_message.reply_text.await_args[0][0])
 
     async def test_empty_find_offers_the_button_and_the_button_asks(self):
         update = fake_update("солярис море")
@@ -1276,7 +1276,7 @@ class Ask(unittest.IsolatedAsyncioTestCase):
                     mock.patch.object(bot, "search_in_inpx_records", return_value=([], False, [])):
                 await bot.check_inpx(update, SimpleNamespace(args=None))
         reply = update.effective_message.reply_text.await_args
-        self.assertEqual(reply[0][0], "не найдено")
+        self.assertEqual(reply[0][0], "not found")
         data = reply[1]["reply_markup"].inline_keyboard[0][0].callback_data
 
         with mock.patch.object(bot, "run_ask") as run_ask:
@@ -1290,7 +1290,39 @@ class Ask(unittest.IsolatedAsyncioTestCase):
         update = fake_callback("ask_llm:bbbbbbbb")
         with mock.patch.object(bot, "run_ask", side_effect=AssertionError):
             await bot.ask_llm_callback(update, None)
-        self.assertIn("устарел", update.effective_message.reply_text.await_args[0][0])
+        self.assertIn("out of date", update.effective_message.reply_text.await_args[0][0])
+
+
+
+class Languages(unittest.IsolatedAsyncioTestCase):
+    def test_every_locale_has_the_same_keys_and_placeholders(self):
+        import string
+        import i18n
+
+        def shape(strings):
+            return {k: sorted(f for _, f, _, _ in string.Formatter().parse(v) if f)
+                    for k, v in strings.items()}
+
+        for lang, strings in i18n.STRINGS.items():
+            self.assertEqual(shape(strings), shape(i18n.STRINGS["en"]), lang)
+
+    async def test_choice_is_saved_and_used_for_replies(self):
+        import i18n
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+            i18n, "USER_LANG_PATH", os.path.join(tmp, "langs.json")
+        ), mock.patch.object(i18n, "USER_LANG", {}), mock.patch.object(bot, "ALLOWED_USER_IDS", {1}):
+            update = fake_callback("lang:ru")
+            await bot.lang_callback(update, None)
+            self.assertEqual(update.effective_message.reply_text.await_args[0][0], "Язык: русский.")
+
+            i18n.USER_LANG.clear()
+            i18n.load_user_langs()  # as after a restart
+            self.assertEqual(i18n.USER_LANG, {1: "ru"})
+
+            update = fake_update("/info")
+            await bot.use_user_language(update, None)
+            await bot.info_cmd(update, SimpleNamespace(args=[]))
+            self.assertIn("Использование", update.effective_message.reply_text.await_args[0][0])
 
 
 if __name__ == "__main__":

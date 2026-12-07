@@ -26,6 +26,8 @@ from urllib.parse import urljoin, urlsplit
 
 import httpx
 
+from i18n import t
+
 logger = logging.getLogger(__name__)
 
 RESULTS_PER_QUERY = 25  # records shown to the model per catalog query
@@ -341,16 +343,16 @@ async def _post(client: httpx.AsyncClient, cfg: Config, path: str, body: dict) -
             timeout=cfg.timeout_seconds,
         )
     except httpx.HTTPError as e:
-        raise LLMError(f"нет связи с моделью ({type(e).__name__})") from e
+        raise LLMError(t("llm_no_connection", name=type(e).__name__)) from e
     if response.status_code != 200:
         logger.warning("LLM endpoint answered %s: %s", response.status_code, response.text[:500])
-        raise LLMError(f"модель ответила ошибкой {response.status_code}")
+        raise LLMError(t("llm_http_error", status=response.status_code))
     try:
         data = response.json()
     except ValueError as e:
-        raise LLMError("непонятный ответ модели") from e
+        raise LLMError(t("llm_bad_answer")) from e
     if not isinstance(data, dict):
-        raise LLMError("непонятный ответ модели")
+        raise LLMError(t("llm_bad_answer"))
     return data
 
 
@@ -391,7 +393,7 @@ class _ChatCompletions:
                     (u.get("prompt_tokens_details") or {}).get("cached_tokens", 0),
                     u.get("completion_tokens", 0))
         except (KeyError, IndexError, TypeError, AttributeError) as e:
-            raise LLMError("непонятный ответ модели") from e
+            raise LLMError(t("llm_bad_answer")) from e
         if calls:
             self.messages.append({"role": "assistant", "content": message.get("content"),
                                   "tool_calls": calls})
@@ -451,7 +453,7 @@ class _Responses:
                     (u.get("input_tokens_details") or {}).get("cached_tokens", 0),
                     u.get("output_tokens", 0))
         except (KeyError, TypeError, AttributeError) as e:
-            raise LLMError("непонятный ответ модели") from e
+            raise LLMError(t("llm_bad_answer")) from e
         self.input = []
         urls = [u for u in urls if isinstance(u, str) and u.startswith(("http://", "https://"))]
         return Turn("".join(text), calls, used, tuple(queries), tuple(urls))
@@ -495,7 +497,7 @@ async def run(
         queries = queries[:MAX_QUERIES_PER_CALL]
         if not queries:
             return "error: give at least one query"
-        await report("🔎 Ищу в каталоге: " + "; ".join(queries))
+        await report(t("llm_searching_catalog", queries="; ".join(queries)))
         out = []
         for query in queries:
             found, truncated = await asyncio.to_thread(search, query)
@@ -519,7 +521,7 @@ async def run(
         url = args.get("url")
         if not isinstance(url, str):
             return "error: url must be a string"
-        await report("📖 Читаю: " + (urlsplit(url).hostname or url))
+        await report(t("llm_reading", host=urlsplit(url).hostname or url))
         try:
             final_url, text = await fetch_page(client, url)
         except PageRefused as e:
@@ -546,7 +548,7 @@ async def run(
         turn = await conversation.ask(client, must_finish=step == cfg.max_steps - 1)
         usage.add(turn)
         for query in filter(None, turn.web_queries):
-            await report("🌐 Ищу в сети: " + query)
+            await report(t("llm_searching_web", query=query))
         for url in turn.web_urls:
             # Citations carry "utm_source=openai"; the model may quote either form.
             fetched.update((url, url.replace("?utm_source=openai", "").replace("&utm_source=openai", "")))
@@ -568,4 +570,4 @@ async def run(
             else:
                 output = f"error: unknown tool {name!r}"
             conversation.tool_output(call_id, output)
-    raise LLMError("модель не дала ответа")
+    raise LLMError(t("llm_no_answer"))

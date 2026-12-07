@@ -16,6 +16,8 @@ ExecStart=/home/library/venv/bin/python /home/library/library-telegram-bot.git/b
 
 ProtectSystem=strict
 ProtectHome=read-only
+# The only writable place: /var/lib/library-telegram-bot (user languages)
+StateDirectory=library-telegram-bot
 NoNewPrivileges=yes
 CapabilityBoundingSet=
 AmbientCapabilities=

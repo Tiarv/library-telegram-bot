@@ -1,0 +1,67 @@
+"""
+UI translations: locales/<lang>.json maps message keys to str.format
+templates. The language of the update being handled lives in a context
+variable (set by bot.use_user_language before any handler runs), so t()
+needs no language argument; each user's choice is kept in a JSON file.
+"""
+from __future__ import annotations
+
+import contextvars
+import json
+import logging
+import os
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_LANG = "en"
+LOCALES_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "locales")
+
+STRINGS: dict[str, dict[str, str]] = {}
+for _name in sorted(os.listdir(LOCALES_DIR)):
+    if _name.endswith(".json"):
+        with open(os.path.join(LOCALES_DIR, _name), encoding="utf-8") as _f:
+            STRINGS[_name[:-5]] = json.load(_f)
+
+LANG: contextvars.ContextVar[str] = contextvars.ContextVar("lang", default=DEFAULT_LANG)
+
+# user_id -> language code. systemd's StateDirectory= is the only place the
+# sandboxed service may write; without it (a local run) the cache dir is used.
+USER_LANG_PATH = os.path.join(
+    os.environ.get("STATE_DIRECTORY")
+    or os.path.join(os.path.dirname(os.path.abspath(__file__)), "cache"),
+    "user_lang.json",
+)
+USER_LANG: dict[int, str] = {}
+
+
+def t(key: str, **kwargs) -> str:
+    return STRINGS[LANG.get()][key].format(**kwargs)
+
+
+def load_user_langs() -> None:
+    path = USER_LANG_PATH
+    try:
+        with open(path, encoding="utf-8") as f:
+            raw = json.load(f)
+    except FileNotFoundError:
+        return
+    except (OSError, ValueError) as e:
+        logger.warning("Cannot read user languages from %s: %s", path, e)
+        return
+    USER_LANG.clear()
+    # A language whose file was removed falls back to the default.
+    USER_LANG.update({int(uid): lang for uid, lang in raw.items() if lang in STRINGS})
+
+
+def set_user_lang(user_id: int, lang: str) -> None:
+    """Remember the choice; it still holds until restart if the file cannot be written."""
+    path = USER_LANG_PATH
+    USER_LANG[user_id] = lang
+    tmp = path + ".tmp"
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({str(k): v for k, v in USER_LANG.items()}, f)
+        os.replace(tmp, path)
+    except OSError as e:
+        logger.warning("Cannot save user languages to %s: %s", path, e)

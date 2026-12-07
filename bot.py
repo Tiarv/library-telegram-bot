@@ -16,11 +16,13 @@ import time
 
 import httpx
 
+import i18n
 import inpx_common
 import llm_search
 import search_index
 from telegram.error import BadRequest, NetworkError, RetryAfter, TelegramError
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, BotCommand
+from i18n import t
 from telegram.constants import ChatAction, ParseMode
 from telegram.helpers import effective_message_type
 from telegram.ext import (
@@ -30,6 +32,7 @@ from telegram.ext import (
     MessageHandler,
     CallbackQueryHandler,
     ContextTypes,
+    TypeHandler,
     filters,
 )
 
@@ -81,10 +84,6 @@ SEARCH_INDEX_PATH = inpx_common.SEARCH_INDEX_PATH
 MAX_MATCH_COLLECT = 9999
 MAX_MATCH_DISPLAY = 9999
 
-# Shown next to books their library took off its site (deleted in the
-# catalog, no other version) whose file is still in the archive.
-WITHDRAWN_MARK = "снята"
-
 # Telegram's hard limit for one message.
 TELEGRAM_MAX_MESSAGE_LEN = 4096
 
@@ -92,9 +91,6 @@ CHECK_CONFIRM_THRESHOLD = 20
 SEARCH_RESULTS_MESSAGE_DELAY_SECONDS = 2.0
 # Pause before the one retry of a failed result-list message.
 SEND_RETRY_DELAY_SECONDS = 5.0
-
-# Prefix prepended to follow-up chunks of long messages.
-CONTINUATION_PREFIX = "…продолжение…\n\n"
 
 # Allowed /get target formats: a short alphanumeric word. The value ends
 # up in a temp-file suffix and in a Telegram caption, so anything else is
@@ -181,10 +177,7 @@ def get_book_size_for_match(match: dict) -> int | None:
 
 
 def _too_big_text(size: int) -> str:
-    return (
-        f"Файл занимает {format_mb(size)}, а Telegram принимает от ботов "
-        f"не больше {format_mb(TELEGRAM_DOC_LIMIT_BYTES)}."
-    )
+    return t("too_big", size=format_mb(size), limit=format_mb(TELEGRAM_DOC_LIMIT_BYTES))
 
 
 def build_safe_caption(prefix: str, match: dict) -> str:
@@ -685,9 +678,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             if cached is None or cached[2] != search_id:
                 # Link from an older search: its number means another book now.
                 if message:
-                    await message.reply_text(
-                        "Эта ссылка из старого поиска. Повторите поиск."
-                    )
+                    await message.reply_text(t("old_link"))
             else:
                 # Pretend user ran "/get <index>" or "/info <index>"
                 context.args = [str(index)]
@@ -705,7 +696,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
         if arg.startswith(("get_", "info_")):
             if message:
-                await message.reply_text("Неверный параметр ссылки.")
+                await message.reply_text(t("bad_link"))
             return
 
     # Normal /start without deep-link: keep behaviour as-is
@@ -717,21 +708,7 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if message is None:
         return
 
-    help_text = (
-        "/find <слова>      Поиск книги в каталогах по ключевым словам. Пробел = И, -слово = НЕ\n"
-        "/get <n> [формат]  Получить книгу по номеру #n из поиска.\n"
-        "  Примеры:\n"
-        "    /get 3         – отправит книгу как есть\n"
-        "    /get 3 epub    – конвертирует книгу в EPUB\n"
-        "  Поддерживаемые форматы включают: epub, fb2, pdf, txt, html, doc, mobi и другие\n"
-        "/info <n>          Показывает данные о книге по номеру #n из поиска.\n"
-        "/compare a b       Сравнить данные о книгах #n1 и #n2 из поиска.\n"
-        "/dump              Полный каталог всех книг (CSV в zip).\n"
-        "/ask <запрос>      Поиск с ИИ по описанию своими словами (если настроен).\n"
-        "/help              Показать эту справку.\n"
-        "\n"
-        f"«{WITHDRAWN_MARK}» в списке: книгу убрали с сайта библиотеки, но файл есть в архиве.\n"
-    )
+    help_text = t("help", mark=t("withdrawn_mark"))
 
     await message.reply_text(
         f"<pre>{html.escape(help_text)}</pre>",
@@ -812,9 +789,7 @@ async def _send_html_chunk(message, text_html: str) -> None:
         await _send_with_one_retry(send)
     except TelegramError:
         try:
-            await message.reply_text(
-                "Список оборван из-за ошибки связи. Повторите поиск."
-            )
+            await message.reply_text(t("list_broken"))
         except TelegramError:
             pass
         raise
@@ -831,27 +806,26 @@ async def send_long_text(message, text: str) -> None:
     the user before the error propagates (like _send_html_chunk does).
     """
     limit = TELEGRAM_MAX_MESSAGE_LEN
+    continuation = t("continuation")
     try:
         if len(text) <= limit:
             await _send_with_one_retry(lambda: message.reply_text(text))
             return
 
-        rest_limit = max(100, limit - len(CONTINUATION_PREFIX))
+        rest_limit = max(100, limit - len(continuation))
         pos = 0
         first = True
         while pos < len(text):
             take = limit if first else rest_limit
             payload = text[pos : pos + take]
             if not first:
-                payload = CONTINUATION_PREFIX + payload
+                payload = continuation + payload
             await _send_with_one_retry(lambda: message.reply_text(payload))
             pos += take
             first = False
     except TelegramError:
         try:
-            await message.reply_text(
-                "Вывод оборван из-за ошибки связи. Повторите запрос."
-            )
+            await message.reply_text(t("output_broken"))
         except TelegramError:
             pass
         raise
@@ -865,11 +839,13 @@ async def send_matches_list(
     header_prefix: str,
 ) -> None:
     total_matches = len(matches)
+    continuation = t("continuation")
+    withdrawn_mark = t("withdrawn_mark")
 
     # Per-line HTML budget: leaves room for the continuation prefix and
     # for the link markup, so that no message can exceed Telegram's limits
     # even after HTML escaping (which can expand text up to 6x).
-    line_budget = max(120, TELEGRAM_MAX_MESSAGE_LEN - len(CONTINUATION_PREFIX) - 80)
+    line_budget = max(120, TELEGRAM_MAX_MESSAGE_LEN - len(continuation) - 80)
 
     lines: list[str] = []
     for idx, rec in enumerate(matches[:MAX_MATCH_DISPLAY], start=1):
@@ -883,7 +859,7 @@ async def send_matches_list(
         # Editions of one book often differ only in language: show it.
         lang = (rec.get("lang") or "").strip()[:8]
         lang_html = f"{html.escape(lang)} " if lang else ""
-        mark_html = f" · {WITHDRAWN_MARK}" if rec.get("withdrawn") else ""
+        mark_html = f" · {html.escape(withdrawn_mark)}" if rec.get("withdrawn") else ""
 
         # Deep-link for /info
         info_deeplink = f"https://t.me/{BOT_USERNAME}?start=info_{search_id}_{idx}"
@@ -909,10 +885,10 @@ async def send_matches_list(
 
     header_plain = f"{header_prefix} ({total_matches}"
     if truncated:
-        header_plain += f"+, search truncated at {MAX_MATCH_COLLECT}"
+        header_plain += t("list_truncated", limit=MAX_MATCH_COLLECT)
     header_plain += ").\n"
     if total_matches > MAX_MATCH_DISPLAY:
-        header_plain += f"Показаны только первые {MAX_MATCH_DISPLAY}.\n"
+        header_plain += t("list_only_first", limit=MAX_MATCH_DISPLAY)
 
     header = html.escape(header_plain)
 
@@ -924,12 +900,12 @@ async def send_matches_list(
         budget = (
             TELEGRAM_MAX_MESSAGE_LEN
             if first_chunk
-            else TELEGRAM_MAX_MESSAGE_LEN - len(CONTINUATION_PREFIX)
+            else TELEGRAM_MAX_MESSAGE_LEN - len(continuation)
         )
         candidate = current + line + "\n"
 
         if len(candidate) > budget and current.strip():
-            text_to_send = current if first_chunk else CONTINUATION_PREFIX + current
+            text_to_send = current if first_chunk else continuation + current
 
             await _send_html_chunk(message, text_to_send)
             if SEARCH_RESULTS_MESSAGE_DELAY_SECONDS > 0:
@@ -940,7 +916,7 @@ async def send_matches_list(
             current = candidate
 
     if current.strip():
-        text_to_send = current if first_chunk else CONTINUATION_PREFIX + current
+        text_to_send = current if first_chunk else continuation + current
         await _send_html_chunk(message, text_to_send)
 
 
@@ -1016,11 +992,7 @@ async def check_inpx(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         args = (message.text or "").split()
 
     if not args:
-        await message.reply_text(
-            "Please provide a search query, e.g.:\n"
-            "  Asimov Robots\n"
-            "  Asimov Robots epub\n"
-        )
+        await message.reply_text(t("find_empty_query"))
         return
 
     # The flag works anywhere in the query: only as the last word it used
@@ -1030,7 +1002,7 @@ async def check_inpx(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         args = [a for a in args if a.lower() not in ("--all", "+all")]
 
     if not args:
-        await message.reply_text("Использование: /find <ключевые слова>")
+        await message.reply_text(t("find_usage"))
         return
 
     pattern = " ".join(args)
@@ -1039,33 +1011,23 @@ async def check_inpx(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     # whole catalog.
     positive_tokens, _negative_tokens = inpx_common.tokenize_query(pattern)
     if not positive_tokens:
-        await message.reply_text(
-            "Запрос должен содержать хотя бы одно слово без '-'.\n"
-            "Примеры:\n"
-            "  /find Пелевин\n"
-            "  /find Пелевин -fb2"
-        )
+        await message.reply_text(t("find_need_positive"))
         return
 
     # A missing catalog (disk not mounted) or an unreadable one (e.g.
-    # being replaced on disk right now) is not "не найдено" — the check
+    # being replaced on disk right now) is not "not found" — the check
     # below is False for both. It opens every catalog, so it runs in a
     # worker thread like every other catalog read; a stalled network
     # mount must not freeze the whole bot.
     missing = await asyncio.to_thread(_missing_catalogs)
     if len(missing) == len(INPX_FILES):
-        await message.reply_text("Каталог недоступен. Попробуйте позже.")
+        await message.reply_text(t("catalog_unavailable"))
         return
 
     # A pasted long text must still fit into one message.
     shown = pattern if len(pattern) <= 200 else pattern[:199] + "…"
-    partial = (
-        f"⚠️ Часть каталога недоступна ({', '.join(missing)}): "
-        "поиск идёт только по остальным.\n"
-        if missing
-        else ""
-    )
-    await message.reply_text(f"{partial}⌛ Ищу: {shown}\n")
+    partial = t("partial_catalog", names=", ".join(missing)) if missing else ""
+    await message.reply_text(partial + t("searching", query=shown))
 
     matches, truncated, failed = await asyncio.to_thread(
         search_in_inpx_records,
@@ -1079,10 +1041,7 @@ async def check_inpx(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     # in `missing`; they are not reported twice.
     failed = [name for name in failed if name not in missing]
     if failed:
-        await message.reply_text(
-            f"⚠️ Не удалось дочитать каталог ({', '.join(failed)}): "
-            "результаты могут быть неполными. Повторите поиск позже."
-        )
+        await message.reply_text(t("catalog_read_failed", names=", ".join(failed)))
 
     if not matches:
         # Typed /get n must not reach back into an older search.
@@ -1094,9 +1053,9 @@ async def check_inpx(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
                 token = secrets.token_hex(4)
                 PENDING_ASK[key] = (token, pattern)
                 markup = InlineKeyboardMarkup(
-                    [[InlineKeyboardButton("🤖 Спросить ИИ", callback_data=f"ask_llm:{token}")]]
+                    [[InlineKeyboardButton(t("ask_ai_button"), callback_data=f"ask_llm:{token}")]]
                 )
-        await message.reply_text("не найдено", reply_markup=markup)
+        await message.reply_text(t("not_found"), reply_markup=markup)
         return
 
     matches = dedupe_and_sort_matches(matches)
@@ -1108,16 +1067,12 @@ async def check_inpx(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         MATCH_CACHE[key] = (matches, truncated, search_id)
 
     if total_matches > CHECK_CONFIRM_THRESHOLD and not show_all:
-        header_lines = [
-            f"Найдено {total_matches} подходящих записей. "
-            "Уточните запрос или нажмите кнопку:"
-        ]
 
         keyboard = InlineKeyboardMarkup(
             [
                 [
                     InlineKeyboardButton(
-                        text="Show all results (+all)",
+                        text=t("show_all_button"),
                         callback_data=f"show_all_results:{search_id}",
                     )
                 ]
@@ -1125,7 +1080,7 @@ async def check_inpx(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         )
 
         await message.reply_text(
-            "\n".join(header_lines),
+            t("found_many", total=total_matches),
             reply_markup=keyboard,
         )
         return
@@ -1135,7 +1090,7 @@ async def check_inpx(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         matches=matches,
         truncated=truncated,
         search_id=search_id,
-        header_prefix="Matches",
+        header_prefix=t("header_matches"),
     )
 
 
@@ -1151,7 +1106,7 @@ async def _take_button(update: Update):
     if not user or user.id not in ALLOWED_USER_IDS:
         if query:
             try:
-                await query.answer("Нет доступа", show_alert=True)
+                await query.answer(t("no_access"), show_alert=True)
             except TelegramError:
                 pass
         return None
@@ -1162,7 +1117,7 @@ async def _take_button(update: Update):
     if message is None:
         try:
             await query.answer(
-                "Сообщение слишком старое. Повторите поиск, пожалуйста.",
+                t("message_too_old"),
                 show_alert=True,
             )
         except TelegramError:
@@ -1199,9 +1154,7 @@ async def show_all_results_callback(
     # an older search must not list the newest results.
     button_search_id = (query.data or "").partition(":")[2]
     if not cached or not cached[0] or cached[2] != button_search_id:
-        await message.reply_text(
-            "Результаты поиска недоступны. Повторите поиск еще раз."
-        )
+        await message.reply_text(t("results_unavailable"))
         return
 
     matches, truncated, search_id = cached
@@ -1210,7 +1163,7 @@ async def show_all_results_callback(
         matches,
         truncated=truncated,
         search_id=search_id,
-        header_prefix="Все совпадения",
+        header_prefix=t("header_all_matches"),
     )
 
 
@@ -1226,21 +1179,21 @@ def _ask_search(query: str) -> tuple[list[dict], bool]:
 async def run_ask(message, key: tuple[int, int] | None, request: str) -> None:
     """Answer a free-form request with the LLM (see llm_search.py)."""
     if LLM_CONFIG is None:
-        await message.reply_text("Поиск с ИИ не настроен (нет секции [llm] в bot.conf).")
+        await message.reply_text(t("ask_not_configured"))
         return
     if key is None:
         return
     if key in ASK_BUSY:
-        await message.reply_text("Предыдущий запрос к ИИ ещё выполняется, подождите.")
+        await message.reply_text(t("ask_busy"))
         return
     ASK_BUSY.add(key)
     try:
-        status = await message.reply_text("🤔 Подбираю книги…")
+        status = await message.reply_text(t("ask_thinking"))
         started = time.monotonic()
         steps: list[str] = []
 
         async def show() -> None:
-            lines = [f"🤔 Подбираю книги… {int(time.monotonic() - started)} с"]
+            lines = [t("ask_thinking_elapsed", seconds=int(time.monotonic() - started))]
             lines += steps[-ASK_STATUS_STEPS:]
             try:
                 await status.edit_text("\n".join(lines)[:TELEGRAM_MAX_MESSAGE_LEN])
@@ -1270,10 +1223,10 @@ async def run_ask(message, key: tuple[int, int] | None, request: str) -> None:
                         request[:LLM_MAX_REQUEST_CHARS], LLM_CONFIG, client, _ask_search, progress
                     )
         except TimeoutError:
-            await message.reply_text("ИИ не успел ответить. Повторите или уточните запрос.")
+            await message.reply_text(t("ask_timeout"))
             return
         except llm_search.LLMError as e:
-            await message.reply_text(f"Не удалось получить ответ ИИ: {e}.")
+            await message.reply_text(t("ask_failed", error=e))
             return
         finally:
             ticker.cancel()
@@ -1292,12 +1245,12 @@ async def run_ask(message, key: tuple[int, int] | None, request: str) -> None:
             len(result.records) + result.dropped,
         )
 
-        text = result.answer or "Модель не дала текстового ответа."
+        text = result.answer or t("ask_no_text")
         if result.dropped:
             total = len(result.records) + result.dropped
-            text += f"\n\nСписок сокращён: показаны первые {len(result.records)} из {total} подобранных записей."
+            text += t("ask_dropped", shown=len(result.records), total=total)
         if result.external:
-            text += "\n\nВнешние источники (не проверены):\n" + "\n".join(
+            text += t("ask_external") + "\n".join(
                 f"• {title} — {url}" for title, url in result.external
             )
         await send_long_text(message, text)
@@ -1309,7 +1262,7 @@ async def run_ask(message, key: tuple[int, int] | None, request: str) -> None:
                 result.records,
                 truncated=False,
                 search_id=search_id,
-                header_prefix="Подобрано",
+                header_prefix=t("header_picked"),
             )
     finally:
         ASK_BUSY.discard(key)
@@ -1321,10 +1274,7 @@ async def ask_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     request = " ".join(context.args or []).strip()
     if not request:
-        await message.reply_text(
-            "Опишите, что хотите найти, например:\n"
-            "  /ask что-нибудь как «Пикник на обочине», но про море"
-        )
+        await message.reply_text(t("ask_usage"))
         return
     await run_ask(message, _cache_key_from_update(update), request)
 
@@ -1338,7 +1288,7 @@ async def ask_llm_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     pending = PENDING_ASK.get(key) if key is not None else None
     token = (update.callback_query.data or "").partition(":")[2]
     if not pending or pending[0] != token:
-        await message.reply_text("Этот запрос устарел. Повторите поиск.")
+        await message.reply_text(t("ask_stale"))
         return
     del PENDING_ASK[key]
     await run_ask(message, key, pending[1])
@@ -1350,21 +1300,13 @@ async def pickfmt(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
 
     if not context.args:
-        await message.reply_text(
-            "Использование: /get <номер> [формат]\n"
-            "Пример:\n"
-            "  /get 1        – отправит оригинальный файл\n"
-            "  /get 1 epub   – конвертирует первую книгу в EPUB\n"
-            "  /get 1 pdf    – конвертирует первую книгу в PDF"
-        )
+        await message.reply_text(t("get_usage"))
         return
 
     # Parse index
     index = _parse_index(context.args[0])
     if index is None:
-        await message.reply_text(
-            "Первый аргумент должен быть числом, напр. /get 1 epub"
-        )
+        await message.reply_text(t("get_index_not_number"))
         return
 
     # Optional format: must be a short alphanumeric word (it is used in
@@ -1372,24 +1314,18 @@ async def pickfmt(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     target_format_arg = context.args[1] if len(context.args) >= 2 else ""
     target_format = target_format_arg.strip().lstrip(".").lower()
     if target_format and not TARGET_FORMAT_RE.match(target_format):
-        await message.reply_text(
-            "Формат должен быть коротким словом из букв и цифр, напр. /get 1 epub"
-        )
+        await message.reply_text(t("get_bad_format"))
         return
 
     key = _cache_key_from_update(update)
     cached = MATCH_CACHE.get(key) if key is not None else None
     if cached is None:
-        await message.reply_text(
-            "Сначала выполните поиск\n"
-        )
+        await message.reply_text(t("search_first"))
         return
 
     matches = cached[0]
     if not 1 <= index <= len(matches):
-        await message.reply_text(
-            f"Поиск не содержит результата с таким номером: всего было найдено {len(matches)} книг"
-        )
+        await message.reply_text(t("no_such_index", total=len(matches)))
         return
 
     match = matches[index - 1]
@@ -1412,9 +1348,7 @@ async def pickfmt(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             return
 
         if not tmp_book_path:
-            await message.reply_text(
-                "Запись была найдена, но книгу не получилось извлечь. Запросите другую книгу."
-            )
+            await message.reply_text(t("extract_failed"))
             return
 
         try:
@@ -1425,9 +1359,7 @@ async def pickfmt(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             await message.reply_document(
                 document=data,
                 filename=send_name or os.path.basename(tmp_book_path),
-                caption=build_safe_caption(
-                    "found (original file)", match
-                ),
+                caption=build_safe_caption(t("caption_original"), match),
             )
         except Exception as e:
             logger.error(
@@ -1435,9 +1367,7 @@ async def pickfmt(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                 tmp_book_path,
                 e,
             )
-            await message.reply_text(
-                "Книга извлечена, но ее не получилось отправить :("
-            )
+            await message.reply_text(t("send_failed"))
         finally:
             try:
                 os.remove(tmp_book_path)
@@ -1449,9 +1379,7 @@ async def pickfmt(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     # Otherwise: convert to requested format. A request waiting for the lock
     # would hold one of the few update slots and stall every other user.
     if CONVERT_LOCK.locked():
-        await message.reply_text(
-            "Сейчас идёт другая конвертация, повторите через минуту."
-        )
+        await message.reply_text(t("convert_busy"))
         return
     async with CONVERT_LOCK:
         tmp_out_path, send_name = await asyncio.to_thread(
@@ -1461,9 +1389,7 @@ async def pickfmt(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         )
 
     if not tmp_out_path:
-        await message.reply_text(
-            f"Запись найдена, но извлечь или преобразовать книгу в формат {target_format!r} не получилось :("
-        )
+        await message.reply_text(t("convert_failed", fmt=target_format.upper()))
         return
 
     try:
@@ -1477,7 +1403,7 @@ async def pickfmt(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             document=data,
             filename=send_name or os.path.basename(tmp_out_path),
             caption=build_safe_caption(
-                f"найдено (конвертировано в {target_format.upper()})", match
+                t("caption_converted", fmt=target_format.upper()), match
             ),
         )
     except Exception as e:
@@ -1487,9 +1413,7 @@ async def pickfmt(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             target_format,
             e,
         )
-        await message.reply_text(
-            f"Книга конвертирована в {target_format.upper()}, но ее не получилось отправить."
-        )
+        await message.reply_text(t("converted_send_failed", fmt=target_format.upper()))
     finally:
         try:
             os.remove(tmp_out_path)
@@ -1507,27 +1431,23 @@ async def info_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
 
     if not context.args:
-        await message.reply_text("Использование: /info <номер в поиске>")
+        await message.reply_text(t("info_usage"))
         return
 
     index = _parse_index(context.args[0])
     if index is None:
-        await message.reply_text("Первый аргумент должен быть числом, напр. /info 1")
+        await message.reply_text(t("info_index_not_number"))
         return
 
     key = _cache_key_from_update(update)
     cached = MATCH_CACHE.get(key) if key is not None else None
     if cached is None:
-        await message.reply_text(
-            "Результаты поиска неизвестны. Выполните поиск."
-        )
+        await message.reply_text(t("search_first"))
         return
 
     matches = cached[0]
     if not 1 <= index <= len(matches):
-        await message.reply_text(
-            f"Поиск не содержит результата с таким номером: всего было найдено {len(matches)} книг"
-        )
+        await message.reply_text(t("no_such_index", total=len(matches)))
         return
 
     match = matches[index - 1]
@@ -1537,12 +1457,12 @@ async def info_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     # Compute size in background (extraction is I/O heavy)
     size_bytes = await asyncio.to_thread(get_book_size_for_match, match)
     size_str = (
-        format_mb(size_bytes) if isinstance(size_bytes, int) else "неизвестно (не удалось извлечь)"
+        format_mb(size_bytes) if isinstance(size_bytes, int) else t("size_unknown")
     )
 
     # Build human-readable info text
     lines: list[str] = []
-    lines.append("Метаданные книги:")
+    lines.append(t("info_title"))
     lines.append("")
 
     inpx_path = match.get("inpx_path") or ""
@@ -1557,25 +1477,25 @@ async def info_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     for i, value in enumerate(fields, start=1):
         value = value.strip()
         if not value:
-            value = "«empty»"
+            value = t("empty_value")
 
         if field_names and i <= len(field_names):
             label = field_names[i - 1]
         else:
-            label = f"Field {i}"
+            label = t("field_n", n=i)
 
         lines.append(f"{label}: {value}")
 
     lines.append("")
-    lines.append(f"Контейнер каталога: {os.path.basename(match.get('inpx_path') or '<?>')}")
-    lines.append(f"Файл индекса внутри контейнера: {match.get('index_inner_name') or '<?>'}")
-    lines.append(f"Путь к контейнеру (относительный): {match.get('container_relpath') or '<?>'}")
-    lines.append(f"Внутреннее имя книги: {match.get('inner_book_name') or '<?>'}")
-    lines.append(f"Выявленное расширение: {match.get('ext') or ('<?>' )}")
+    lines.append(t("info_inpx", value=os.path.basename(match.get("inpx_path") or "<?>")))
+    lines.append(t("info_index_file", value=match.get("index_inner_name") or "<?>"))
+    lines.append(t("info_container", value=match.get("container_relpath") or "<?>"))
+    lines.append(t("info_inner_name", value=match.get("inner_book_name") or "<?>"))
+    lines.append(t("info_ext", value=match.get("ext") or "<?>"))
     lines.append("")
-    lines.append(f"Действительный объем: {size_str}")
+    lines.append(t("info_size", value=size_str))
     if match.get("withdrawn"):
-        lines.append("Снята с сайта библиотеки (в каталоге помечена удалённой), файл есть в архиве.")
+        lines.append(t("info_withdrawn"))
 
     text = "\n".join(lines)
 
@@ -1591,31 +1511,25 @@ async def compare_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         return
 
     if len(context.args) < 2:
-        await message.reply_text("Использование: /compare <номер первой книги из поиска> <номер второй книги из поиска>")
+        await message.reply_text(t("compare_usage"))
         return
 
     idx1 = _parse_index(context.args[0])
     idx2 = _parse_index(context.args[1])
     if idx1 is None or idx2 is None:
-        await message.reply_text(
-            "Оба аргумента должны быть числами, напр. /compare 1 2"
-        )
+        await message.reply_text(t("compare_not_numbers"))
         return
 
     key = _cache_key_from_update(update)
     cached = MATCH_CACHE.get(key) if key is not None else None
     if cached is None:
-        await message.reply_text(
-            "Сначала выполните поиск."
-        )
+        await message.reply_text(t("search_first"))
         return
 
     matches = cached[0]
     total = len(matches)
     if not (1 <= idx1 <= total) or not (1 <= idx2 <= total):
-        await message.reply_text(
-            f"Поиск не содержит результата с таким номером: всего было найдено {len(matches)} книг."
-        )
+        await message.reply_text(t("no_such_index", total=total))
         return
 
     match1 = matches[idx1 - 1]
@@ -1625,7 +1539,7 @@ async def compare_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     fields2 = match2.get("fields") or []
 
     if not fields1 and not fields2:
-        await message.reply_text("Метаданные для данных книг не найдены.")
+        await message.reply_text(t("compare_no_metadata"))
         return
 
     inpx1 = match1.get("inpx_path") or ""
@@ -1659,12 +1573,12 @@ async def compare_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         if not label and names2 and i <= len(names2) and names2[i - 1].strip():
             label = names2[i - 1].strip()
         if not label:
-            label = f"Field {i}"
+            label = t("field_n", n=i)
 
         if not v1:
-            v1 = "«empty»"
+            v1 = t("empty_value")
         if not v2:
-            v2 = "«empty»"
+            v2 = t("empty_value")
 
         diff_lines.append(f"{label}:")
         diff_lines.append(f"  #{idx1}: {v1}")
@@ -1672,9 +1586,7 @@ async def compare_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         diff_lines.append("")
 
     header_lines: list[str] = []
-    header_lines.append(
-        f"Сравнение книг #{idx1} и #{idx2} из последнего поиска:"
-    )
+    header_lines.append(t("compare_title", a=idx1, b=idx2))
 
     def summarize(rec: dict, idx: int) -> None:
         author = rec.get("author") or "<?>"
@@ -1684,9 +1596,9 @@ async def compare_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         rel = rec.get("container_relpath") or "<?>"
         inner = rec.get("inner_book_name") or "<?>"
         header_lines.append(f"  #{idx}: {author} — {title} {ext}")
-        header_lines.append(f"       Индекс: {inpx_name}")
-        header_lines.append(f"       Путь: {rel}")
-        header_lines.append(f"       Файл: {inner}")
+        header_lines.append(t("compare_index", value=inpx_name))
+        header_lines.append(t("compare_path", value=rel))
+        header_lines.append(t("compare_file", value=inner))
 
     summarize(match1, idx1)
     summarize(match2, idx2)
@@ -1694,12 +1606,10 @@ async def compare_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     header_lines.append("")
 
     if not diff_lines:
-        header_lines.append(
-            "Различий не обнаружено"
-        )
+        header_lines.append(t("compare_no_diff"))
         text = "\n".join(header_lines)
     else:
-        header_lines.append("Различающиеся поля:")
+        header_lines.append(t("compare_diff"))
         header_lines.append("")
         text = "\n".join(header_lines + diff_lines)
 
@@ -1720,10 +1630,7 @@ async def export_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         return
 
     if not os.path.isdir(CACHE_DIR):
-        await message.reply_text(
-            "Экспорт из каталога сейчас недоступен.\n"
-            "Повторите попытку завтра."
-        )
+        await message.reply_text(t("export_unavailable"))
         return
 
     meta = inpx_common.load_catalog_meta(CATALOG_META_PATH) or {}
@@ -1745,10 +1652,7 @@ async def export_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     part_names = [name for name in listed if name in all_files]
 
     if not part_names:
-        await message.reply_text(
-            "Экспорт каталога сейчас недоступен.\n"
-            "Повторите попытку завтра."
-        )
+        await message.reply_text(t("export_unavailable"))
         return
 
     with contextlib.ExitStack() as stack:
@@ -1761,38 +1665,30 @@ async def export_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
                 for name in part_names
             ]
         except OSError:
-            await message.reply_text(
-                "Каталог сейчас обновляется. Повторите попытку через минуту."
-            )
+            await message.reply_text(t("export_updating"))
             return
 
         total_parts = len(part_names)
-        header_msg = f"Отправляю каталог в {total_parts} частях."
+        header_msg = t("export_header", total=total_parts)
         if listed and len(part_names) < len(listed):
             # Parts of the current generation went missing (e.g. a
             # manual cache cleanup): say so instead of shipping a
             # silently incomplete catalog.
-            header_msg += (
-                f"\n⚠️ Каталог неполный: доступны только {len(part_names)} "
-                f"из {len(listed)} частей последней сборки."
-            )
+            header_msg += t("export_incomplete", available=len(part_names), total=len(listed))
         if meta.get("generated_at"):
-            header_msg += f"\nGenerated at: {meta['generated_at']}"
+            header_msg += t("export_generated_at", when=meta["generated_at"])
         await message.reply_text(header_msg)
 
         for idx, (name, f) in enumerate(zip(part_names, files), start=1):
             size = os.fstat(f.fileno()).st_size
             if size > TELEGRAM_DOC_LIMIT_BYTES:
-                await message.reply_text(
-                    f"Том {idx} ({name}, {format_mb(size)}) превышает лимит "
-                    f"Telegram {format_mb(TELEGRAM_DOC_LIMIT_BYTES)} и не может быть отправлен."
-                )
+                await message.reply_text(t(
+                    "export_part_too_big", idx=idx, name=name, size=format_mb(size),
+                    limit=format_mb(TELEGRAM_DOC_LIMIT_BYTES),
+                ))
                 continue
 
-            caption = (
-                f"Catalog export – part {idx} of {total_parts}\n"
-                f"Size: {format_mb(size)}"
-            )
+            caption = t("export_caption", idx=idx, total=total_parts, size=format_mb(size))
 
             try:
                 # Read off the event loop like pickfmt does; the retry
@@ -1805,9 +1701,36 @@ async def export_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
                 )
             except Exception as e:
                 logger.error("Failed to send catalog part %s: %s", name, e)
-                await message.reply_text(
-                    f"Не получилось послать том каталога {idx} ({name})."
-                )
+                await message.reply_text(t("export_part_failed", idx=idx, name=name))
+
+
+async def use_user_language(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Runs before every handler: t() then speaks the user's language."""
+    user = update.effective_user
+    i18n.LANG.set(i18n.USER_LANG.get(user.id, i18n.DEFAULT_LANG) if user else i18n.DEFAULT_LANG)
+
+
+async def lang_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = update.effective_message
+    if message is None:
+        return
+    buttons = [
+        [InlineKeyboardButton(strings["lang_name"], callback_data=f"lang:{lang}")]
+        for lang, strings in i18n.STRINGS.items()
+    ]
+    await message.reply_text(t("lang_choose"), reply_markup=InlineKeyboardMarkup(buttons))
+
+
+async def lang_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = await _take_button(update)
+    if message is None:
+        return
+    lang = (update.callback_query.data or "").partition(":")[2]
+    if lang not in i18n.STRINGS:
+        return
+    i18n.set_user_lang(update.callback_query.from_user.id, lang)
+    i18n.LANG.set(lang)
+    await message.reply_text(t("lang_set"))
 
 
 async def log_any_update(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1848,24 +1771,27 @@ async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> N
     if message is None or user is None or user.id not in ALLOWED_USER_IDS:
         return
     try:
-        await message.reply_text("Что-то пошло не так. Повторите запрос.")
+        await message.reply_text(t("error_generic"))
     except TelegramError:
         pass
 
 
 async def post_init(application: Application) -> None:
-    # Only the "canonical" commands; aliases still work but won't be suggested
-    commands = [
-        BotCommand("help", "Показать справку"),
-        BotCommand("find", "Искать книгу по ключевым словам. Пробел = И, -слово = НЕ"),
-        BotCommand("get", "Получить книгу по номеру в поиске"),
-        BotCommand("info", "Получить информацию о книге по номеру в поиске"),
-        BotCommand("compare", "Сравнить данные двух книг по их номерам в поиске"),
-        BotCommand("dump", "Получить полный каталог"),
-    ]
+    # Only the "canonical" commands; aliases still work but won't be
+    # suggested. Telegram picks the list by the client's language; English
+    # is the default for every other one.
+    names = ["help", "find", "get", "info", "compare", "dump", "lang"]
     if LLM_CONFIG is not None:
-        commands.append(BotCommand("ask", "Поиск с ИИ по описанию своими словами"))
-    await application.bot.set_my_commands(commands)
+        names.append("ask")
+    for lang in i18n.STRINGS:
+        token = i18n.LANG.set(lang)
+        try:
+            commands = [BotCommand(name, t(f"cmd_{name}")) for name in names]
+        finally:
+            i18n.LANG.reset(token)
+        await application.bot.set_my_commands(
+            commands, language_code=None if lang == i18n.DEFAULT_LANG else lang
+        )
 
     global BOT_USERNAME
     me = await application.bot.get_me()
@@ -1920,6 +1846,11 @@ def add_handlers(application: Application) -> None:
         )
     )
     application.add_handler(CallbackQueryHandler(ask_llm_callback, pattern="^ask_llm:"))
+    application.add_handler(CommandHandler("lang", lang_cmd, filters=allowed_users_filter))
+    application.add_handler(CallbackQueryHandler(lang_callback, pattern="^lang:"))
+
+    # Before everything else, so every handler replies in the user's language.
+    application.add_handler(TypeHandler(Update, use_user_language), group=-2)
 
     # Log every update
     application.add_handler(
@@ -1944,6 +1875,7 @@ def add_handlers(application: Application) -> None:
 
 def main() -> None:
     load_config()
+    i18n.load_user_langs()
 
     application = (
         ApplicationBuilder()

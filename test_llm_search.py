@@ -234,7 +234,7 @@ class UsageAndResponsesApi(unittest.IsolatedAsyncioTestCase):
         result = await world.run(cfg=cfg, progress=progress)
         self.assertEqual(result.external, [("Free", "https://a.test/free")])
         self.assertEqual(result.usage.web_searches, 1)
-        self.assertEqual(steps[0], "🌐 Ищу в сети: solaris free")
+        self.assertEqual(steps[0], "🌐 Searching the web: solaris free")
         first = world.llm_requests[0]
         self.assertIn({"type": "web_search"}, first["tools"])
         self.assertEqual(first["include"], ["web_search_call.action.sources"])

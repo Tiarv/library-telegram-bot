@@ -27,10 +27,16 @@ Another telegram bot that provides interface to INPX-based libraries
 /compare a b       two books side by side
 /dump              the whole catalog as CSV parts
 /ask <request>     LLM search in your own words (if configured)
+/lang              choose the language (English or Russian)
 ```
 
 Result lists show each edition's language and format, e.g. `[en fb2]`. When `/find`
 finds nothing and `/ask` is configured, a button offers to ask the LLM instead.
+
+Replies are in English until a user picks another language with `/lang`; the choice
+is kept per user in `user_lang.json` (in systemd's state directory,
+`/var/lib/library-telegram-bot/`, or in `cache/` when run by hand). All texts live in
+`locales/<lang>.json`: a new file there adds a language.
 
 
 ## Search index
@@ -135,3 +141,5 @@ $ cd library-telegram-bot.git && git pull
 # systemctl start generate-catalog.service
 # systemctl restart library.service
 ```
+If `etc/systemd/system/library.service` changed, copy it again (and `systemctl daemon-reload`)
+before the restart.
