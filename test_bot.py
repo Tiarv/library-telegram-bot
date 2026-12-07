@@ -1254,6 +1254,26 @@ class BusyConversion(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Another conversion", update.effective_message.reply_text.await_args[0][0])
 
 
+class ResultsExpire(unittest.IsolatedAsyncioTestCase):
+    async def test_results_unused_for_an_hour_are_dropped_used_ones_kept(self):
+        for patcher in (mock.patch.dict(bot.MATCH_CACHE, clear=True),
+                        mock.patch.dict(bot.MATCH_USED, clear=True)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        now = 1000.0
+        with mock.patch.object(bot.time, "monotonic", side_effect=lambda: now):
+            bot._cache_matches((1, 1), ([{"title": "idle"}], False, "aaaaaaaa"))
+            bot._cache_matches((2, 2), ([{"title": "busy"}], False, "bbbbbbbb"))
+            now += 3000
+            self.assertIsNotNone(bot._cached_matches((2, 2)))  # a use restarts its hour
+            now += 1000
+            self.assertIsNotNone(bot._cached_matches((2, 2)))
+            self.assertNotIn((1, 1), bot.MATCH_CACHE)  # memory freed without its owner
+            update = fake_update("/get 1")
+            await bot.pickfmt(update, SimpleNamespace(args=["1"]))
+        self.assertIn("Run a search first", update.effective_message.reply_text.await_args[0][0])
+
+
 class NotFoundForgetsOldResults(unittest.IsolatedAsyncioTestCase):
     async def test_get_after_empty_search_does_not_reach_older_search(self):
         bot.MATCH_CACHE[(1, 1)] = ([{"title": "old"}], False, "aaaaaaaa")
@@ -1443,6 +1463,29 @@ class Languages(unittest.IsolatedAsyncioTestCase):
             await bot.use_user_language(update, None)
             await bot.info_cmd(update, SimpleNamespace(args=[]))
             self.assertIn("Использование", update.effective_message.reply_text.await_args[0][0])
+
+    async def test_info_labels_an_unnamed_column_in_the_users_language(self):
+        import i18n
+        with tempfile.TemporaryDirectory() as tmp:
+            inpx = os.path.join(tmp, "lib.inpx")
+            line = record("Solaris", folder="arch.zip").replace("\r\n", "\x04\r\n")
+            with zipfile.ZipFile(inpx, "w") as zf:
+                # A trailing ';' names an empty 15th column, as in real catalogs.
+                zf.writestr("structure.info", "AUTHOR;GENRE;TITLE;SERIES;SERNO;FILE;SIZE;"
+                                              "LIBID;DEL;EXT;DATE;INSNO;FOLDER;LANG;")
+                zf.writestr("a.inp", line)
+            match = {**inpx_common.parse_inpx_record(line, 12, "a.inp"),
+                     "inpx_path": inpx, "index_inner_name": "a.inp"}
+            update = fake_update("/info 1")
+            token = i18n.LANG.set("ru")
+            try:
+                with mock.patch.dict(bot.MATCH_CACHE, {(1, 1): ([match], False, "id")}):
+                    await bot.info_cmd(update, SimpleNamespace(args=["1"]))
+            finally:
+                i18n.LANG.reset(token)
+            text = update.effective_message.reply_text.await_args[0][0]
+            self.assertIn("TITLE: Solaris", text)
+            self.assertIn("Поле 15: «пусто»", text)
 
     def test_malformed_language_file_does_not_stop_the_bot(self):
         import i18n

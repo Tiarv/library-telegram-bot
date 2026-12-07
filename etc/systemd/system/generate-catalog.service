@@ -29,7 +29,7 @@ LockPersonality=yes
 RestrictNamespaces=yes
 RestrictAddressFamilies=AF_UNIX AF_INET
 # The process itself stays under 100 MB, but the cgroup also counts the page
-# cache of the files it writes (the 1.7 GB search index): at 768M the kernel
+# cache of the files it writes (the 1.1 GB search index): at 768M the kernel
 # throttled the build from 3.5 to 6 minutes. The cache is reclaimable.
 MemoryHigh=3G
 MemoryMax=4G

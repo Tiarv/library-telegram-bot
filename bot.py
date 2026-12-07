@@ -75,6 +75,10 @@ BOT_USERNAME: str | None = None
 # search_id is embedded in result links/buttons so that links from an older
 # search cannot silently resolve against a newer one.
 MATCH_CACHE: dict[tuple[int, int], tuple[list[dict], bool, str]] = {}
+# key -> time.monotonic() of the last search or use: a full list takes ~16 MB,
+# so lists untouched for MATCH_CACHE_TTL_SECONDS are dropped.
+MATCH_USED: dict[tuple[int, int], float] = {}
+MATCH_CACHE_TTL_SECONDS = 3600
 
 # /ask (llm_search.py): None unless bot.conf has an [llm] section with a key.
 LLM_CONFIG: llm_search.Config | None = None
@@ -331,6 +335,8 @@ def _save_invited(users: dict[int, int], handles: dict[str, int]) -> None:
     os.makedirs(os.path.dirname(INVITED_PATH), exist_ok=True)
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump({"users": {str(k): v for k, v in users.items()}, "handles": handles}, f)
+        f.flush()
+        os.fsync(f.fileno())  # an empty file after a crash would stop the bot at start
     os.replace(tmp, INVITED_PATH)
 
 
@@ -380,17 +386,6 @@ def _parse_prices(raw: str) -> tuple[float, ...] | None:
             "[, per 1000 web searches]"
         )
     return prices
-
-
-def _read_inpx_field_names(inpx_path: str) -> list[str] | None:
-    """
-    Field names for display: structure.info names via the shared module,
-    with empty positions replaced by 'Field N' placeholders.
-    """
-    raw_names = inpx_common.read_inpx_field_names(inpx_path)
-    if raw_names is None:
-        return None
-    return [name if name else f"Field {i + 1}" for i, name in enumerate(raw_names)]
 
 
 def _field_value(fields: list[str], index: int | None) -> str:
@@ -543,7 +538,7 @@ def extract_and_convert_to_format(match: dict, target_format: str):
         return None, None
 
     # Derive a nice output filename: base + .<format>
-    base_name = os.path.splitext(send_name or os.path.basename(tmp_book_path))[0]
+    base_name = os.path.splitext(send_name)[0]
     out_filename = f"{base_name}.{target_format}"
 
     tmp_out_path = None
@@ -719,7 +714,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             index = int(deep_link.group(3))
 
             key = _cache_key_from_update(update)
-            cached = MATCH_CACHE.get(key) if key is not None else None
+            cached = _cached_matches(key)
             if cached is None or cached[2] != search_id:
                 # Link from an older search: its number means another book now.
                 if message:
@@ -759,6 +754,25 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         f"<pre>{html.escape(help_text)}</pre>",
         parse_mode=ParseMode.HTML,
     )
+
+
+def _cached_matches(key: tuple[int, int] | None):
+    """The user's last search results, or None; drops every list unused for an hour."""
+    now = time.monotonic()
+    for k, used in list(MATCH_USED.items()):
+        if now - used > MATCH_CACHE_TTL_SECONDS:
+            del MATCH_USED[k]
+            MATCH_CACHE.pop(k, None)
+    cached = MATCH_CACHE.get(key) if key is not None else None
+    if cached is not None:
+        MATCH_USED[key] = now
+    return cached
+
+
+def _cache_matches(key: tuple[int, int], cached: tuple[list[dict], bool, str]) -> None:
+    _cached_matches(None)  # drop the expired lists of other users
+    MATCH_CACHE[key] = cached
+    MATCH_USED[key] = time.monotonic()
 
 
 def _cache_key_from_update(update: Update) -> tuple[int, int] | None:
@@ -1148,7 +1162,7 @@ async def _search_and_reply(update: Update, message, pattern: str, show_all: boo
 
     search_id = secrets.token_hex(4)
     if key is not None:
-        MATCH_CACHE[key] = (matches, truncated, search_id)
+        _cache_matches(key, (matches, truncated, search_id))
 
     if total_matches > CHECK_CONFIRM_THRESHOLD and not show_all:
 
@@ -1234,7 +1248,7 @@ async def show_all_results_callback(
     query = update.callback_query
 
     key = _cache_key_from_update(update)
-    cached = MATCH_CACHE.get(key) if key is not None else None
+    cached = _cached_matches(key)
     # The button carries the id of the search it belongs to; a button from
     # an older search must not list the newest results.
     button_search_id = (query.data or "").partition(":")[2]
@@ -1258,7 +1272,7 @@ async def next_results_callback(update: Update, context: ContextTypes.DEFAULT_TY
     if message is None:
         return
     key = _cache_key_from_update(update)
-    cached = MATCH_CACHE.get(key) if key is not None else None
+    cached = _cached_matches(key)
     _, search_id, start = ((update.callback_query.data or "") + "::").split(":")[:3]
     # A button from an older search must not page through a newer one.
     if not cached or cached[2] != search_id or not (start.isascii() and start.isdigit()) \
@@ -1359,7 +1373,7 @@ async def run_ask(message, key: tuple[int, int] | None, request: str) -> None:
         await send_long_text(message, text)
         if result.records:
             search_id = secrets.token_hex(4)
-            MATCH_CACHE[key] = (result.records, False, search_id)
+            _cache_matches(key, (result.records, False, search_id))
             await send_matches_list(
                 message,
                 result.records,
@@ -1423,7 +1437,7 @@ async def _last_matches(update: Update, message, *indexes: int) -> list[dict] | 
     after telling the user why these 1-based indexes cannot be used.
     """
     key = _cache_key_from_update(update)
-    cached = MATCH_CACHE.get(key) if key is not None else None
+    cached = _cached_matches(key)
     if cached is None:
         await message.reply_text(t("search_first"))
         return None
@@ -1512,7 +1526,7 @@ async def pickfmt(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await _send_temp_file(
             message,
             tmp_book_path,
-            send_name or os.path.basename(tmp_book_path),
+            send_name,
             build_safe_caption(t("caption_original"), match),
             t("send_failed"),
         )
@@ -1537,7 +1551,7 @@ async def pickfmt(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await _send_temp_file(
         message,
         tmp_out_path,
-        send_name or os.path.basename(tmp_out_path),
+        send_name,
         build_safe_caption(t("caption_converted", fmt=target_format.upper()), match),
         t("converted_send_failed", fmt=target_format.upper()),
     )
@@ -1583,7 +1597,7 @@ async def info_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     # Reading structure.info touches the (large) INPX zip; never block the
     # event loop with it.
     field_names = (
-        await asyncio.to_thread(_read_inpx_field_names, inpx_path)
+        await asyncio.to_thread(inpx_common.read_inpx_field_names, inpx_path)
         if inpx_path
         else None
     )
@@ -1593,7 +1607,8 @@ async def info_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not value:
             value = t("empty_value")
 
-        if field_names and i <= len(field_names):
+        # An empty position gets the translated "Field N" like one past the end.
+        if field_names and i <= len(field_names) and field_names[i - 1]:
             label = field_names[i - 1]
         else:
             label = t("field_n", n=i)

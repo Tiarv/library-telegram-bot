@@ -72,7 +72,7 @@
   "get_usage": "Usage: /get <number> [format]\nExample:\n  /get 1        – sends the original file\n  /get 1 epub   – converts the first book to EPUB\n  /get 1 pdf    – converts the first book to PDF",
   "get_index_not_number": "The first argument must be a number, e.g. /get 1 epub",
   "get_bad_format": "The format must be a short word of letters and digits, e.g. /get 1 epub",
-  "search_first": "Run a search first.",
+  "search_first": "Run a search first (results are kept for an hour after their last use).",
   "no_such_index": "The search has no result with that number: it found {total} books.",
   "extract_failed": "The record was found, but the book could not be extracted. Try another book.",
   "send_failed": "The book was extracted, but could not be sent :(",

@@ -43,6 +43,8 @@ whole file on every invite, which would bring a deleted entry back.
 Result lists show each edition's language and format, e.g. `[en fb2]`. When `/find`
 finds nothing and `/ask` is configured, a button offers to ask the LLM instead. A list
 longer than `max_match_display` (250) ends with a "Next" button for the following ones.
+`/get n`, `/info n` and the list's buttons work while the list is in use: a user's last
+results are forgotten after an hour without use (or a restart), to free their memory.
 
 Replies are in English until a user picks another language with `/lang`; the choice
 is kept per user in `user_lang.json` (in systemd's state directory,
