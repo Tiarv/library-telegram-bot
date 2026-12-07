@@ -199,7 +199,8 @@ class IterInpxLines(unittest.TestCase):
         with open(self.inpx, "wb") as f:  # copy finished
             f.write(good)
         self.assertEqual(ic.read_inpx_field_names(self.inpx), ["AUTHOR", "GENRE", "TITLE", ""])
-        self.assertEqual(ic.find_field_index(self.inpx, "TITLE", None), 2)
+        # Names read now: no DEL, FOLDER or LANG column, so no default positions.
+        self.assertEqual(ic.catalog_layout(self.inpx), (None, None, None))
 
     def test_unreadable_index_file_fails_the_read(self):
         real_open = zipfile.ZipFile.open

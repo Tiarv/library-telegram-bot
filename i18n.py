@@ -12,6 +12,8 @@ import json
 import logging
 import os
 
+import inpx_common
+
 logger = logging.getLogger(__name__)
 
 DEFAULT_LANG = "en"
@@ -61,13 +63,8 @@ def load_user_langs() -> None:
 
 def set_user_lang(user_id: int, lang: str) -> None:
     """Remember the choice; it still holds until restart if the file cannot be written."""
-    path = USER_LANG_PATH
     USER_LANG[user_id] = lang
-    tmp = path + ".tmp"
     try:
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump({str(k): v for k, v in USER_LANG.items()}, f)
-        os.replace(tmp, path)
+        inpx_common.write_json_atomic(USER_LANG_PATH, {str(k): v for k, v in USER_LANG.items()})
     except OSError as e:
-        logger.warning("Cannot save user languages to %s: %s", path, e)
+        logger.warning("Cannot save user languages to %s: %s", USER_LANG_PATH, e)

@@ -151,13 +151,7 @@ def build(path: str, inpx_files: list[str], sigs: list[dict]) -> None:
                 # shortcut: a structure.info that fails to read while the rest
                 # of the INPX reads fine bakes the default positions in until
                 # the catalog changes; read it twice and compare if that shows up.
-                names = inpx_common.read_inpx_field_names(inpx_path)
-                del_index = inpx_common.field_index_from_names(
-                    names, "DEL", inpx_common.DEFAULT_DEL_INDEX
-                )
-                folder_index = inpx_common.field_index_from_names(
-                    names, "FOLDER", inpx_common.DEFAULT_FOLDER_INDEX
-                )
+                del_index, folder_index, _ = inpx_common.catalog_layout(inpx_path)
                 catalogs.append((src_id, inpx_path, del_index, folder_index))
                 con.execute(
                     "INSERT INTO src VALUES (?, ?, ?)", (src_id, inpx_path, folder_index)

@@ -16,7 +16,6 @@ from __future__ import annotations
 import csv
 import fcntl
 import io
-import json
 import logging
 import os
 import sys
@@ -56,28 +55,10 @@ CATALOG_VERSION = 4  # bump if CSV schema or what gets exported changes
 
 def save_catalog_meta(meta: Dict[str, Any]) -> None:
     """
-    Write catalog metadata atomically (mkstemp + rename, mode 0640).
+    Write catalog metadata atomically, on disk like the parts it lists.
     Raises on failure: the caller must not clean up old parts after that.
     """
-    os.makedirs(CACHE_DIR, mode=0o770, exist_ok=True)
-    tmp_path = None
-    try:
-        fd, tmp_path = tempfile.mkstemp(
-            prefix=".catalog_meta.", suffix=".tmp", dir=CACHE_DIR
-        )
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(meta, f, ensure_ascii=False, indent=2)
-            f.flush()
-            os.fsync(f.fileno())  # on disk before the rename, like the parts it lists
-        os.chmod(tmp_path, 0o640)
-        os.replace(tmp_path, CATALOG_META_PATH)
-        tmp_path = None
-    finally:
-        if tmp_path:
-            try:
-                os.remove(tmp_path)
-            except OSError:
-                pass
+    inpx_common.write_json_atomic(CATALOG_META_PATH, meta)
 
 
 def catalog_cache_is_valid(
@@ -144,7 +125,7 @@ def inpx_columns(inpx_path: str) -> List[str]:
     """
     Column names for one INPX, one per field position, as many as its
     longest record has: the structure.info name (upper-cased, the way
-    find_field_index reads it), or 'FieldN' where there is none.
+    field_index_from_names reads it), or 'FieldN' where there is none.
 
     Rows are written by these names, so two libraries with different
     layouts each land in the right columns of the shared CSV.
@@ -198,9 +179,7 @@ def _catalog_rows(inpx_files: List[str], columns: Dict[str, List[str]], undelete
         # (their DEL column says so). Unlike the search index, which lists
         # only books on disk, any undeleted twin counts as the replacement.
         # `undeleted`: inpx_common.undeleted_title_keys.
-        del_index = inpx_common.find_field_index(
-            inpx_path, "DEL", inpx_common.DEFAULT_DEL_INDEX
-        )
+        del_index = inpx_common.catalog_layout(inpx_path)[0]
 
         # No try/except here on purpose: a read or write error must
         # fail the whole run so the previous catalog is kept, instead

@@ -1376,6 +1376,16 @@ class Ask(unittest.IsolatedAsyncioTestCase):
         status.delete.assert_awaited()
         self.assertEqual(bot.ASK_BUSY, set())
 
+    async def test_get_after_an_answer_without_picks_does_not_reach_older_search(self):
+        bot.MATCH_CACHE[(1, 1)] = ([{"title": "old"}], False, "aaaaaaaa")
+        update = fake_update("/ask x")
+        update.effective_message.reply_text.return_value = SimpleNamespace(
+            edit_text=mock.AsyncMock(), delete=mock.AsyncMock())
+        with mock.patch.object(bot.llm_search, "run", return_value=bot.llm_search.Result("Нет")), \
+                mock.patch.object(bot, "send_long_text"):
+            await bot.ask_cmd(update, SimpleNamespace(args=["x"]))
+        self.assertNotIn((1, 1), bot.MATCH_CACHE)
+
     async def test_progress_shows_elapsed_time_steps_and_typing(self):
         update = fake_update("/ask x")
         message = update.effective_message

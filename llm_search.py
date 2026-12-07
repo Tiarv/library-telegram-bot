@@ -292,7 +292,8 @@ async def fetch_page(client: httpx.AsyncClient, url: str) -> tuple[str, str]:
                     break
             text = body[:PAGE_MAX_BYTES].decode(response.encoding or "utf-8", "replace")
             if "html" in ctype:
-                text = html_to_text(text)
+                # ~0.2 s for 1 MB: off the event loop that serves every user.
+                text = await asyncio.to_thread(html_to_text, text)
             return url, text[:PAGE_MAX_CHARS]
     raise PageRefused("too many redirects")
 

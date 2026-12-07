@@ -331,13 +331,10 @@ def load_invited() -> None:
 
 
 def _save_invited(users: dict[int, int], handles: dict[str, int]) -> None:
-    tmp = INVITED_PATH + ".tmp"
-    os.makedirs(os.path.dirname(INVITED_PATH), exist_ok=True)
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump({"users": {str(k): v for k, v in users.items()}, "handles": handles}, f)
-        f.flush()
-        os.fsync(f.fileno())  # an empty file after a crash would stop the bot at start
-    os.replace(tmp, INVITED_PATH)
+    # Synced to disk: an empty file after a crash would stop the bot at start.
+    inpx_common.write_json_atomic(
+        INVITED_PATH, {"users": {str(k): v for k, v in users.items()}, "handles": handles}
+    )
 
 
 def load_llm_config(cfg) -> llm_search.Config | None:
@@ -398,9 +395,7 @@ def _with_languages(matches: list[dict]) -> list[dict]:
     for rec in matches:
         path = rec["inpx_path"]
         if path not in lang_index:
-            lang_index[path] = inpx_common.find_field_index(
-                path, "LANG", inpx_common.DEFAULT_LANG_INDEX
-            )
+            lang_index[path] = inpx_common.catalog_layout(path)[2]
         rec["lang"] = _field_value(rec.get("fields") or [], lang_index[path])
     return matches
 
@@ -418,7 +413,7 @@ def search_in_inpx_records(pattern: str, max_collect: int = 100, scan: bool = Tr
 
     Records whose DEL field is "1" are skipped. The DEL and FOLDER
     positions come from structure.info, with defaults when it is missing
-    (see inpx_common.find_field_index).
+    (see inpx_common.catalog_layout).
 
     The search index built hourly by generate_catalog.py answers in
     milliseconds (see search_index.py), also while it is from older
@@ -460,17 +455,7 @@ def search_in_inpx_records(pattern: str, max_collect: int = 100, scan: bool = Tr
             failed.append(os.path.basename(inpx_path))
             continue
 
-        # One structure.info read per catalog covers both indexes.
-        names = inpx_common.read_inpx_field_names(inpx_path)
-        del_index = inpx_common.field_index_from_names(
-            names, "DEL", inpx_common.DEFAULT_DEL_INDEX
-        )
-        folder_index = inpx_common.field_index_from_names(
-            names, "FOLDER", inpx_common.DEFAULT_FOLDER_INDEX
-        )
-        lang_index = inpx_common.field_index_from_names(
-            names, "LANG", inpx_common.DEFAULT_LANG_INDEX
-        )
+        del_index, folder_index, lang_index = inpx_common.catalog_layout(inpx_path)
 
         try:
             for index_inner_name, line in inpx_common.iter_inpx_lines(inpx_path):
@@ -1370,6 +1355,9 @@ async def run_ask(message, key: tuple[int, int] | None, request: str) -> None:
             text += t("ask_external") + "\n".join(
                 f"• {title} — {url}" for title, url in result.external
             )
+        if not result.records:
+            # Like an empty /find: typed /get n must not reach back into an older search.
+            MATCH_CACHE.pop(key, None)
         await send_long_text(message, text)
         if result.records:
             search_id = secrets.token_hex(4)

@@ -14,11 +14,13 @@ catalog exporter and the search index always agree on:
 from __future__ import annotations
 
 import configparser
+import contextlib
 import io
 import json
 import logging
 import os
 import struct
+import tempfile
 import zipfile
 
 logger = logging.getLogger(__name__)
@@ -141,7 +143,7 @@ def parse_inpx_record(
       10: extension
 
     The container zip is the FOLDER field at `folder_index` (see
-    find_field_index). When there is no such field or it is empty, the
+    catalog_layout). When there is no such field or it is empty, the
     INPX convention applies: the container is named after the index file,
     "<name>.inp" -> "<name>.zip".
 
@@ -270,11 +272,18 @@ def field_index_from_names(names, field: str, default: int | None) -> int | None
     return None
 
 
-def find_field_index(inpx_path: str, field: str, default: int | None) -> int | None:
+def catalog_layout(inpx_path: str) -> tuple[int | None, int | None, int | None]:
     """
-    Like field_index_from_names, reading structure.info from `inpx_path`.
+    The (DEL, FOLDER, LANG) field positions of a catalog, from one
+    structure.info read, with the defaults when it has none. The scan, the
+    index and the CSV export must all read the same columns.
     """
-    return field_index_from_names(read_inpx_field_names(inpx_path), field, default)
+    names = read_inpx_field_names(inpx_path)
+    return (
+        field_index_from_names(names, "DEL", DEFAULT_DEL_INDEX),
+        field_index_from_names(names, "FOLDER", DEFAULT_FOLDER_INDEX),
+        field_index_from_names(names, "LANG", DEFAULT_LANG_INDEX),
+    )
 
 
 def _find_structure_info_name(names) -> str | None:
@@ -338,7 +347,7 @@ def read_inpx_field_names(inpx_path: str) -> list[str] | None:
 
 def is_deleted_record(line: str, del_index: int | None) -> bool:
     """
-    True if the record's DEL field (see find_field_index) is "1".
+    True if the record's DEL field (see catalog_layout) is "1".
     A line without a record separator is unusable and counts as deleted.
     """
     parts = split_record(line)
@@ -369,7 +378,7 @@ def undeleted_title_keys(inpx_files: list[str]) -> set[int]:
     """
     keys: set[int] = set()
     for path in inpx_files:
-        del_index = find_field_index(path, "DEL", DEFAULT_DEL_INDEX)
+        del_index = catalog_layout(path)[0]
         for _, line in iter_inpx_lines(path):
             if is_deleted_record(line, del_index):
                 continue
@@ -570,6 +579,30 @@ def load_inpx_files_from_bot_conf(config_path) -> list[str]:
     Read inpx_files from bot.conf. Raises ValueError on any problem.
     """
     return load_inpx_files(read_bot_section(config_path))
+
+
+# --- state files ---
+
+def write_json_atomic(path: str, obj) -> None:
+    """
+    Replace `path` with `obj` as JSON: a temp file next to it, on disk
+    (fsync) before the rename, mode 0640. Raises on failure; the old file
+    then stays as it was.
+    """
+    directory = os.path.dirname(os.path.abspath(path))
+    os.makedirs(directory, mode=0o770, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=f".{os.path.basename(path)}.", suffix=".tmp", dir=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(obj, f, ensure_ascii=False, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, 0o640)
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.remove(tmp)
+        raise
 
 
 # --- catalog cache (written by generate_catalog.py, read by /dump) ---
