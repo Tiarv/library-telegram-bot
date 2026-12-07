@@ -188,6 +188,17 @@ class Generator(unittest.TestCase):
             titles.append([row[2] for row in rows[1:]])
         self.assertEqual(titles, [["One", "Two"], ["Three", "Taken off"]])
 
+    def test_byte_limit_below_the_header_still_puts_one_row_in_each_part(self):
+        self.write_inpx("a.inp", record("One") + record("Two"))
+        with mock.patch.object(gc, "MAX_PART_UNCOMPRESSED_BYTES", 1):
+            gc.main()
+        titles = []
+        for name in self.meta()["parts"]:
+            with zipfile.ZipFile(os.path.join(self.cache, name)) as zf:
+                rows = list(csv.reader(io.StringIO(zf.read(zf.namelist()[0]).decode("utf-8"))))
+            titles.append([row[2] for row in rows[1:]])
+        self.assertEqual(titles, [["One"], ["Two"]])
+
     def test_libraries_with_different_layouts_keep_their_columns(self):
         other = os.path.join(os.path.dirname(self.inpx), "other.inpx")
         with open(os.path.join(os.path.dirname(self.inpx), "bot.conf"), "w") as f:

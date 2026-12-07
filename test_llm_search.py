@@ -138,6 +138,17 @@ class Loop(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.answer, "sorry")
         self.assertTrue(world.tool_outputs()[0].startswith("error:"))
 
+    async def test_arguments_of_the_wrong_shape_are_survived(self):
+        searched = []
+        world = FakeWorld([
+            call("search_catalog", {"queries": "лем солярис"}),
+            call("finish", {"answer": "ok", "record_ids": [1],
+                            "external": [{"title": "x", "url": ["https://books.test/"]}]}),
+        ])
+        result = await world.run(search=lambda q: searched.append(q) or ([SOLARIS], False))
+        self.assertEqual(searched, ["лем солярис"])  # one query, not one per letter
+        self.assertEqual((result.records, result.external), ([SOLARIS], []))
+
     async def test_unloadable_url_is_reported_to_the_model(self):
         # A host label over 63 characters: the name lookup raises UnicodeError,
         # which is not an httpx.HTTPError.

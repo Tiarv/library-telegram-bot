@@ -282,14 +282,13 @@ def search(
     Search like bot.search_in_inpx_records, from the index. Takes the
     casefolded words of inpx_common.tokenize_query and returns
     (matches, truncated), or None when the index cannot answer: no word
-    is long enough to look up, a catalog is missing, or the index is
-    missing, unreadable or built from another catalog list.
+    is long enough to look up, or the index is missing, unreadable or
+    built from another catalog list. Records of a catalog that is missing
+    now are left out: /get could not send them.
     """
     looked_up = [n for n in positive if len(n) >= MIN_INDEXED_LEN]
     if not looked_up:
         return None
-    if not all(os.path.isfile(p) for p in inpx_files):
-        return None  # the scan reports the missing catalog
     if not os.path.isfile(path):
         logger.info("No search index at %s; scanning the catalogs", path)
         return None
@@ -308,6 +307,7 @@ def search(
                 return None
             sources = {
                 sid: (p, folder) for sid, p, folder in con.execute("SELECT * FROM src")
+                if os.path.isfile(p)
             }
             # Quoted strings are literal in FTS5; a quote is escaped by doubling.
             query = " AND ".join('"' + n.replace('"', '""') + '"' for n in looked_up)
@@ -318,10 +318,9 @@ def search(
             )
             matches: list[dict] = []
             for src, inner, line, withdrawn in rows:
-                line_cf = line.casefold()
-                if not all(n in line_cf for n in positive):
+                if src not in sources:
                     continue
-                if negative and any(n in line_cf for n in negative):
+                if not inpx_common.line_matches(line.casefold(), positive, negative):
                     continue
                 inpx_path, folder_index = sources[src]
                 parsed = inpx_common.parse_inpx_record(line, folder_index, inner)

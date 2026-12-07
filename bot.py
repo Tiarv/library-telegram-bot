@@ -415,6 +415,8 @@ def search_in_inpx_records(pattern: str, max_collect: int = 100):
         SEARCH_INDEX_PATH, INPX_FILES, positive_needles, negative_needles, max_collect
     )
     if indexed is not None:
+        # The index leaves out catalogs missing now; name them like the scan does.
+        failed = [os.path.basename(p) for p in INPX_FILES if not os.path.isfile(p)]
         return _with_languages(indexed[0]), indexed[1], failed
 
     for inpx_path in INPX_FILES:
@@ -439,14 +441,9 @@ def search_in_inpx_records(pattern: str, max_collect: int = 100):
 
         try:
             for index_inner_name, _, line in inpx_common.iter_inpx_lines(inpx_path):
-                line_cf = line.casefold()
-
-                # AND filter: all positive needles must be present
-                if not all(n in line_cf for n in positive_needles):
-                    continue
-
-                # NOT filter: none of the negative needles may be present
-                if negative_needles and any(n in line_cf for n in negative_needles):
+                if not inpx_common.line_matches(
+                    line.casefold(), positive_needles, negative_needles
+                ):
                     continue
 
                 # shortcut: hides every deleted record, also books taken off
@@ -1840,6 +1837,16 @@ async def log_any_update(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
 async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
     logger.error("Exception while handling an update:", exc_info=context.error)
+    # Tell the user, or a failed request looks like a slow one. Strangers get
+    # nothing: the logging handler also runs for their updates.
+    message = getattr(update, "effective_message", None)
+    user = getattr(update, "effective_user", None)
+    if message is None or user is None or user.id not in ALLOWED_USER_IDS:
+        return
+    try:
+        await message.reply_text("Что-то пошло не так. Повторите запрос.")
+    except TelegramError:
+        pass
 
 
 async def post_init(application: Application) -> None:

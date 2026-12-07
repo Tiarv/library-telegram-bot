@@ -486,7 +486,12 @@ async def run(
             await progress(text)
 
     async def search_catalog(args: dict) -> str:
-        queries = [q for q in args.get("queries") or [] if isinstance(q, str) and q.strip()]
+        queries = args.get("queries") or []
+        if isinstance(queries, str):  # one query instead of a list: not its letters
+            queries = [queries]
+        if not isinstance(queries, list):
+            return "error: queries must be a list of strings"
+        queries = [q for q in queries if isinstance(q, str) and q.strip()]
         queries = queries[:MAX_QUERIES_PER_CALL]
         if not queries:
             return "error: give at least one query"
@@ -530,7 +535,7 @@ async def run(
         picked = [shown[i] for i in dict.fromkeys(ids)]
         external = []
         for item in args.get("external") or []:
-            if isinstance(item, dict) and item.get("url") in fetched:
+            if isinstance(item, dict) and isinstance(item.get("url"), str) and item["url"] in fetched:
                 external.append((str(item.get("title") or item["url"]), item["url"]))
         return Result(answer.strip(), picked[:MAX_PICKS], external[:MAX_EXTERNAL],
                       max(0, len(picked) - MAX_PICKS), usage)

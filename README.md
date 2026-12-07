@@ -126,3 +126,12 @@ The units assume the user `library` and the paths above; for another user, repla
 `/etc/systemd/system/`. The bot's user must be able to read the library's archives
 (e.g. through the group that owns them). The catalog job may use up to 4 GB of memory,
 mostly page cache of the index it writes; the bot itself is limited to 1 GB.
+
+### Updating
+```
+$ cd library-telegram-bot.git && git pull
+# rebuilds the search index if the new code changed its format; until then
+# searches scan the catalogs (seconds each, /ask may time out)
+# systemctl start generate-catalog.service
+# systemctl restart library.service
+```

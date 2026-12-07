@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import csv
 import fcntl
+import io
 import json
 import logging
 import os
@@ -182,6 +183,49 @@ class _CountingCsvWriter:
         return self._fp.write(s)
 
 
+def _catalog_rows(inpx_files: List[str], columns: Dict[str, List[str]], undeleted: set):
+    """Every exported record of every catalog, as a row by column name."""
+    for inpx_path in inpx_files:
+        logger.info("Processing INPX: %s", inpx_path)
+        # Folder and file name only: the CSV goes to users, who need to
+        # tell libraries apart but not to see the server's full paths.
+        source_name = "/".join(inpx_path.split(os.sep)[-2:])
+        cols = columns[inpx_path]
+
+        # Replaced versions are left out, books taken off the site are kept
+        # (their DEL column says so). Unlike the search index, which lists
+        # only books on disk, any undeleted twin counts as the replacement.
+        # `undeleted`: inpx_common.undeleted_title_keys.
+        del_index = inpx_common.find_field_index(
+            inpx_path, "DEL", inpx_common.DEFAULT_DEL_INDEX
+        )
+
+        # No try/except here on purpose: a read or write error must
+        # fail the whole run so the previous catalog is kept, instead
+        # of saving a catalog with silently missing rows.
+        for inner_name, _, line in inpx_common.iter_inpx_lines(inpx_path):
+            parts = inpx_common.split_record(line)
+            if parts is None:
+                continue
+            if inpx_common.is_deleted_record(line, del_index) and (
+                len(parts) < 3
+                or inpx_common.title_key(parts[0], parts[2]) in undeleted
+            ):
+                continue
+
+            # By column name; zip() drops fields beyond the known columns.
+            # shortcut: if a structure.info repeats a column name, only
+            # the last of those values is kept; number them if that shows up.
+            row = dict(
+                zip(cols, (inpx_common.sanitize_csv_cell(p.strip()) for p in parts))
+            )
+            row["source_inpx"] = source_name
+            # An index file's name is a zip entry name, i.e. also
+            # third-party data: sanitise it like the record fields.
+            row["index_inner_name"] = inpx_common.sanitize_csv_cell(inner_name)
+            yield row
+
+
 def generate_catalog_parts(
     inpx_files: List[str], generation_stamp: str, undeleted: set
 ) -> List[str]:
@@ -208,146 +252,46 @@ def generate_catalog_parts(
     header = list(dict.fromkeys(c for cols in columns.values() for c in cols))
     header += ["source_inpx", "index_inner_name"]
 
+    rows = _catalog_rows(inpx_files, columns, undeleted)
+    row = next(rows, None)
     part_paths: List[str] = []
-
-    part_index = 1
-    rows_in_part = 0
-    csv_file = None
-    writer = None
-    counting_writer = None
-    tmp_csv_path = None
-
-    def start_new_part():
-        nonlocal part_index, rows_in_part, csv_file, writer, counting_writer, tmp_csv_path
-        fd, tmp_csv_local = tempfile.mkstemp(suffix=f"-part{part_index:02d}.csv")
-        os.close(fd)
-        csv_file_local = open(tmp_csv_local, "w", encoding="utf-8", newline="")
-        counting_writer_local = _CountingCsvWriter(csv_file_local)
-        csv_writer = csv.DictWriter(
-            counting_writer_local, fieldnames=header, restval=""
-        )
-        csv_writer.writeheader()
-
-        csv_file = csv_file_local
-        writer = csv_writer
-        counting_writer = counting_writer_local
-        tmp_csv_path = tmp_csv_local
-        rows_in_part = 0
-        logger.info("Started new CSV part %d", part_index)
-
-    def finalize_part():
-        nonlocal part_index, rows_in_part, csv_file, writer, counting_writer, tmp_csv_path, part_paths
-        if not csv_file or not tmp_csv_path:
-            return
-
-        csv_file.close()
-        csv_file = None
-
-        part_zip_name = inpx_common.catalog_part_name(part_index, generation_stamp)
-        part_zip_path = os.path.join(CACHE_DIR, part_zip_name)
-
+    total_records = 0
+    while row is not None:
+        index = len(part_paths) + 1
         fd, tmp_zip_path = tempfile.mkstemp(
-            prefix=f".catalog-part{part_index:02d}.",
-            suffix=".zip.tmp",
-            dir=CACHE_DIR,
+            prefix=f".catalog-part{index:02d}.", suffix=".zip.tmp", dir=CACHE_DIR
         )
         os.close(fd)
-
         try:
-            with zipfile.ZipFile(
-                tmp_zip_path, "w", compression=zipfile.ZIP_DEFLATED
-            ) as zf:
-                zf.write(tmp_csv_path, arcname=f"catalog-part{part_index:02d}.csv")
+            count = 0
+            # The CSV is written straight into its zip entry, never to disk whole.
+            with zipfile.ZipFile(tmp_zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf, \
+                    zf.open(f"catalog-part{index:02d}.csv", "w") as entry, \
+                    io.TextIOWrapper(entry, encoding="utf-8", newline="") as text:
+                out = _CountingCsvWriter(text)
+                writer = csv.DictWriter(out, fieldnames=header, restval="")
+                writer.writeheader()
+                # At least one row per part, or a header over the limit loops forever.
+                while row is not None and (count == 0 or (
+                        count < ROWS_PER_PART
+                        and out.bytes_written < MAX_PART_UNCOMPRESSED_BYTES)):
+                    writer.writerow(row)
+                    count += 1
+                    row = next(rows, None)
             os.chmod(tmp_zip_path, 0o640)
-            os.replace(tmp_zip_path, part_zip_path)
-            part_paths.append(part_zip_path)
-            logger.info(
-                "Finalized part %d -> %s (rows: %d)",
-                part_index,
-                part_zip_path,
-                rows_in_part,
+            part_path = os.path.join(
+                CACHE_DIR, inpx_common.catalog_part_name(index, generation_stamp)
             )
+            os.replace(tmp_zip_path, part_path)
         except BaseException:
             try:
                 os.remove(tmp_zip_path)
             except OSError:
                 pass
             raise
-        finally:
-            try:
-                os.remove(tmp_csv_path)
-            except OSError:
-                pass
-            tmp_csv_path = None
-            writer = None
-            counting_writer = None
-            rows_in_part = 0
-            part_index += 1
-
-    start_new_part()
-    total_records = 0
-
-    try:
-        for inpx_path in inpx_files:
-            logger.info("Processing INPX: %s", inpx_path)
-            # Folder and file name only: the CSV goes to users, who need to
-            # tell libraries apart but not to see the server's full paths.
-            source_name = "/".join(inpx_path.split(os.sep)[-2:])
-            cols = columns[inpx_path]
-
-            # Replaced versions are left out, books taken off the site are kept
-            # (their DEL column says so). Unlike the search index, which lists
-            # only books on disk, any undeleted twin counts as the replacement.
-            # `undeleted`: inpx_common.undeleted_title_keys.
-            del_index = inpx_common.find_field_index(
-                inpx_path, "DEL", inpx_common.DEFAULT_DEL_INDEX
-            )
-
-            # No try/except here on purpose: a read or write error must
-            # fail the whole run so the previous catalog is kept, instead
-            # of saving a catalog with silently missing rows.
-            for inner_name, _, line in inpx_common.iter_inpx_lines(inpx_path):
-                parts = inpx_common.split_record(line)
-                if parts is None:
-                    continue
-                if inpx_common.is_deleted_record(line, del_index) and (
-                    len(parts) < 3
-                    or inpx_common.title_key(parts[0], parts[2]) in undeleted
-                ):
-                    continue
-
-                # By column name; zip() drops fields beyond the known columns.
-                # shortcut: if a structure.info repeats a column name, only
-                # the last of those values is kept; number them if that shows up.
-                row = dict(
-                    zip(cols, (inpx_common.sanitize_csv_cell(p.strip()) for p in parts))
-                )
-                row["source_inpx"] = source_name
-                # An index file's name is a zip entry name, i.e. also
-                # third-party data: sanitise it like the record fields.
-                row["index_inner_name"] = inpx_common.sanitize_csv_cell(inner_name)
-                writer.writerow(row)
-                rows_in_part += 1
-                total_records += 1
-
-                if (
-                    rows_in_part >= ROWS_PER_PART
-                    or counting_writer.bytes_written >= MAX_PART_UNCOMPRESSED_BYTES
-                ):
-                    finalize_part()
-                    start_new_part()
-
-        # Finalize last part if it has any rows
-        if rows_in_part > 0 and csv_file:
-            finalize_part()
-    finally:
-        if csv_file:
-            csv_file.close()
-        if tmp_csv_path:
-            try:
-                os.remove(tmp_csv_path)
-            except OSError:
-                pass
+        part_paths.append(part_path)
+        total_records += count
+        logger.info("Finalized part %d -> %s (rows: %d)", index, part_path, count)
 
     logger.info(
         "Catalog generation finished, total records: %d, parts: %d",

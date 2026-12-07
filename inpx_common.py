@@ -118,6 +118,14 @@ def tokenize_query(pattern: str) -> tuple[list[str], list[str]]:
     return positive, negative
 
 
+def line_matches(line_cf: str, positive: list[str], negative: list[str]) -> bool:
+    """
+    The search rule, shared by the catalog scan and the index: every
+    positive token and no negative one occurs in the casefolded line.
+    """
+    return all(n in line_cf for n in positive) and not any(n in line_cf for n in negative)
+
+
 def parse_inpx_record(
     line: str,
     folder_index: int | None = DEFAULT_FOLDER_INDEX,

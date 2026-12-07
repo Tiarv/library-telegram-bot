@@ -594,9 +594,20 @@ class IndexFallback(unittest.TestCase):
             f.write(b"not a database")
         self.assertEqual(self.titles("solaris"), ["Solaris"])
 
-    def test_missing_catalog_is_reported_like_the_scan_does(self):
+    def test_missing_catalog_is_left_out_and_reported_by_the_index(self):
+        other = os.path.join(self.dir.name, "other", "lib2.inpx")
+        os.makedirs(os.path.dirname(other))
+        with zipfile.ZipFile(other, "w") as zf:
+            zf.writestr("a.inp", record("Solaris Two"))
+        add_book_files(other)
+        catalogs = [self.inpx, other]
+        bot.search_index.build(self.index, catalogs, bot.inpx_common.get_inpx_signatures(catalogs))
         os.remove(self.inpx)
-        self.assertEqual(bot.search_in_inpx_records("solaris"), ([], False, ["lib.inpx"]))
+        with mock.patch.object(bot, "INPX_FILES", catalogs), \
+                mock.patch.object(bot.inpx_common, "iter_inpx_lines", side_effect=AssertionError):
+            matches, truncated, failed = bot.search_in_inpx_records("solaris")
+        self.assertEqual(([m["title"] for m in matches], truncated, failed),
+                         (["Solaris Two"], False, ["lib.inpx"]))
 
 
 class PartialSearchWarning(unittest.IsolatedAsyncioTestCase):
@@ -1037,6 +1048,19 @@ class Dedupe(unittest.TestCase):
         )
         self.assertEqual([r["title"] for r in kept], ["T", "U"])
 
+
+
+class UnexpectedError(unittest.IsolatedAsyncioTestCase):
+    async def test_user_is_told_strangers_are_not(self):
+        context = SimpleNamespace(error=RuntimeError("boom"))
+        with mock.patch.object(bot, "ALLOWED_USER_IDS", {1}):
+            allowed, stranger = fake_update("/find x"), fake_update("/find x")
+            stranger.effective_user = SimpleNamespace(id=2)
+            await bot.error_handler(allowed, context)
+            await bot.error_handler(stranger, context)
+            await bot.error_handler(None, context)
+        allowed.effective_message.reply_text.assert_awaited_once()
+        stranger.effective_message.reply_text.assert_not_awaited()
 
 
 class Wiring(unittest.TestCase):
