@@ -35,7 +35,7 @@ RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
 
 # Bound memory: extraction/conversion is also size-capped in code
 MemoryHigh=768M
-MemoryMax=1G
+MemoryMax=1200M
 # If a conversion hits the limit, only the killed process dies (the default,
 # OOMPolicy=stop, would take the whole bot down with it).
 OOMPolicy=continue

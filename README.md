@@ -36,8 +36,9 @@ Telegram's contact picker; `/invite 123456` takes a numeric Telegram id. The Bot
 cannot look a user up by username, so `/invite @name` waits: whoever holds that
 username when they first write to the bot gets access, tied to their id from then on.
 Invited users and pending usernames are kept in `invited_users.json` next to
-`user_lang.json` (see below), with the id of who invited them; delete an entry there
-and restart the bot to take access away.
+`user_lang.json` (see below), with the id of who invited them. To take access away,
+stop the bot, delete the entry there, then start the bot: a running bot rewrites the
+whole file on every invite, which would bring a deleted entry back.
 
 Result lists show each edition's language and format, e.g. `[en fb2]`. When `/find`
 finds nothing and `/ask` is configured, a button offers to ask the LLM instead.
@@ -142,7 +143,7 @@ The units assume the user `library` and the paths above; for another user, repla
 `library` in `User=`, `Group=` and the `/home/library/` paths of the copies in
 `/etc/systemd/system/`. The bot's user must be able to read the library's archives
 (e.g. through the group that owns them). The catalog job may use up to 4 GB of memory,
-mostly page cache of the index it writes; the bot itself is limited to 1 GB.
+mostly page cache of the index it writes; the bot itself is limited to 1.2 GB.
 
 ### Updating
 ```

@@ -157,7 +157,7 @@ def inpx_columns(inpx_path: str) -> List[str]:
     # break by-name column mapping across libraries) or the whole catalog
     # buffered on disk. Runs only when a catalog changed.
     max_fields = 0
-    for _, _, line in inpx_common.iter_inpx_lines(inpx_path):
+    for _, line in inpx_common.iter_inpx_lines(inpx_path):
         parts = inpx_common.split_record(line)
         if parts is not None and len(parts) > max_fields:
             max_fields = len(parts)
@@ -205,7 +205,7 @@ def _catalog_rows(inpx_files: List[str], columns: Dict[str, List[str]], undelete
         # No try/except here on purpose: a read or write error must
         # fail the whole run so the previous catalog is kept, instead
         # of saving a catalog with silently missing rows.
-        for inner_name, _, line in inpx_common.iter_inpx_lines(inpx_path):
+        for inner_name, line in inpx_common.iter_inpx_lines(inpx_path):
             parts = inpx_common.split_record(line)
             if parts is None:
                 continue

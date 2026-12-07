@@ -74,8 +74,8 @@ def decode_inpx_bytes(raw: bytes) -> str:
 
 def iter_inpx_lines(inpx_path: str):
     """
-    Yield (inner_name, lineno, line) for every non-blank line of every
-    index file inside an INPX, decoded; archive metadata files are skipped.
+    Yield (inner_name, line) for every non-blank line of every index file
+    inside an INPX, decoded; archive metadata files are skipped.
     Errors propagate: every caller must know when a catalog was cut short.
     """
     with zipfile.ZipFile(inpx_path, "r") as zf:
@@ -83,10 +83,10 @@ def iter_inpx_lines(inpx_path: str):
             if os.path.basename(inner_name) in INPX_METADATA_BASENAMES:
                 continue
             with zf.open(inner_name, "r") as f:
-                for lineno, raw_line in enumerate(f, start=1):
+                for raw_line in f:
                     line = decode_inpx_bytes(raw_line)
                     if line.strip():
-                        yield inner_name, lineno, line
+                        yield inner_name, line
 
 
 def split_record(line: str) -> list[str] | None:
@@ -370,7 +370,7 @@ def undeleted_title_keys(inpx_files: list[str]) -> set[int]:
     keys: set[int] = set()
     for path in inpx_files:
         del_index = find_field_index(path, "DEL", DEFAULT_DEL_INDEX)
-        for _, _, line in iter_inpx_lines(path):
+        for _, line in iter_inpx_lines(path):
             if is_deleted_record(line, del_index):
                 continue
             parts = split_record(line)

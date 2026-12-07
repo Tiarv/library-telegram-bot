@@ -165,7 +165,7 @@ def build(path: str, inpx_files: list[str], sigs: list[dict]) -> None:
 
             def records(inpx_path, del_index, folder_index):
                 """(index file, line, deleted, parsed record) of every usable record."""
-                for inner, _, line in inpx_common.iter_inpx_lines(inpx_path):
+                for inner, line in inpx_common.iter_inpx_lines(inpx_path):
                     rec = inpx_common.parse_inpx_record(line, folder_index, inner)
                     if rec:
                         yield inner, line, inpx_common.is_deleted_record(line, del_index), rec

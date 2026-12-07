@@ -103,8 +103,8 @@ CACHE_DIR = inpx_common.CACHE_DIR
 CATALOG_META_PATH = inpx_common.CATALOG_META_PATH
 SEARCH_INDEX_PATH = inpx_common.SEARCH_INDEX_PATH
 
-MAX_MATCH_COLLECT = 9999
-MAX_MATCH_DISPLAY = 9999
+MAX_MATCH_COLLECT = 1000
+MAX_MATCH_DISPLAY = 500
 
 # Telegram's hard limit for one message.
 TELEGRAM_MAX_MESSAGE_LEN = 4096
@@ -478,7 +478,7 @@ def search_in_inpx_records(pattern: str, max_collect: int = 100, scan: bool = Tr
         )
 
         try:
-            for index_inner_name, _, line in inpx_common.iter_inpx_lines(inpx_path):
+            for index_inner_name, line in inpx_common.iter_inpx_lines(inpx_path):
                 if not inpx_common.line_matches(
                     line.casefold(), positive_needles, negative_needles
                 ):
@@ -2035,7 +2035,7 @@ def main() -> None:
         .token(BOT_TOKEN)
         # One slow search/conversion/upload must not block other users, but
         # a flood of messages must not spawn unbounded catalog scans either.
-        .concurrent_updates(4)
+        .concurrent_updates(5)
         .post_init(post_init)
         .build()
     )

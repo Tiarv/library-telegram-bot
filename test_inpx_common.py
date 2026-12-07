@@ -186,7 +186,7 @@ class IterInpxLines(unittest.TestCase):
     def test_yields_decoded_record_lines_only(self):
         self.assertEqual(
             list(ic.iter_inpx_lines(self.inpx)),
-            [("a.inp", 1, "one\r\n"), ("a.inp", 3, "два\r\n"), ("b.inp", 1, "три\r\n")],
+            [("a.inp", "one\r\n"), ("a.inp", "два\r\n"), ("b.inp", "три\r\n")],
         )
 
     def test_failed_structure_info_read_is_not_remembered(self):

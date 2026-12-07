@@ -6,6 +6,7 @@ needs no language argument; each user's choice is kept in a JSON file.
 """
 from __future__ import annotations
 
+import contextlib
 import contextvars
 import json
 import logging
@@ -48,8 +49,11 @@ def load_user_langs() -> None:
     except FileNotFoundError:
         return
     # A hand-edited file of the wrong shape must not keep the bot from starting.
+    # Moved aside, kept for repair: the next /lang would overwrite it with only its own choice.
     except (OSError, ValueError, AttributeError, TypeError) as e:
-        logger.warning("Cannot read user languages from %s: %s", path, e)
+        logger.warning("Cannot read user languages from %s (kept as %s.bad): %s", path, path, e)
+        with contextlib.suppress(OSError):
+            os.replace(path, path + ".bad")
         return
     USER_LANG.clear()
     USER_LANG.update(langs)

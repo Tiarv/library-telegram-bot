@@ -29,7 +29,7 @@ def add_book_files(inpx_path):
     names = inpx_common.read_inpx_field_names(inpx_path)
     folder = inpx_common.field_index_from_names(names, "FOLDER", inpx_common.DEFAULT_FOLDER_INDEX)
     books = {}
-    for inner, _, line in inpx_common.iter_inpx_lines(inpx_path):
+    for inner, line in inpx_common.iter_inpx_lines(inpx_path):
         rec = inpx_common.parse_inpx_record(line, folder, inner)
         if rec:
             books.setdefault(rec["container_relpath"], []).append(rec["inner_book_name"])
@@ -1427,6 +1427,10 @@ class Languages(unittest.IsolatedAsyncioTestCase):
                         mock.patch.object(i18n, "USER_LANG", {2: "ru"}):
                     i18n.load_user_langs()
                     self.assertEqual(i18n.USER_LANG, {2: "ru"})
+                    # Kept for repair, out of the way of the next /lang's save.
+                    self.assertFalse(os.path.exists(path))
+                    with open(path + ".bad") as f:
+                        self.assertEqual(f.read(), content)
 
 
 class Invite(unittest.IsolatedAsyncioTestCase):
