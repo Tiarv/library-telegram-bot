@@ -1183,11 +1183,11 @@ class Wiring(unittest.TestCase):
         app, update = self.update(user_id, text)
         with mock.patch.object(bot, "ALLOWED_USER_IDS", {1}):
             bot.add_handlers(app)
-        # Group 0 is every handler that answers; group -1 only logs.
-        return [
-            h for h in app.handlers[0]
-            if getattr(h, "filters", None) is not None and h.filters.check_update(update)
-        ]
+            # Group 0 is every handler that answers; group -1 only logs.
+            return [
+                h for h in app.handlers[0]
+                if getattr(h, "filters", None) is not None and h.filters.check_update(update)
+            ]
 
     def test_strangers_pass_no_handler(self):
         for text in ("/find lem", "/get 1", "/info 1", "/dump", "/whatever", "lem"):
@@ -1427,6 +1427,80 @@ class Languages(unittest.IsolatedAsyncioTestCase):
                         mock.patch.object(i18n, "USER_LANG", {2: "ru"}):
                     i18n.load_user_langs()
                     self.assertEqual(i18n.USER_LANG, {2: "ru"})
+
+
+class Invite(unittest.IsolatedAsyncioTestCase):
+    async def test_invite_grants_access_now_and_after_restart(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+            bot, "INVITED_PATH", os.path.join(tmp, "state", "invited.json")
+        ), mock.patch.object(bot, "INVITED", {}), mock.patch.object(bot, "ALLOWED_USER_IDS", {1}):
+            for args in ([], ["abc"], ["0"], ["-5"], ["²"], ["5", "6"]):
+                update = fake_update("/invite")
+                await bot.invite_cmd(update, SimpleNamespace(args=args))
+                self.assertIn("/invite", update.effective_message.reply_text.await_args[0][0], args)
+            self.assertEqual(bot.ALLOWED_USER_IDS, {1})
+
+            stranger = SimpleNamespace(from_user=SimpleNamespace(id=5))
+            self.assertFalse(bot._Whitelisted().filter(stranger))
+            await bot.invite_cmd(fake_update("/invite 5"), SimpleNamespace(args=["5"]))
+            self.assertTrue(bot._Whitelisted().filter(stranger))
+
+            update = fake_update("/invite 5")
+            await bot.invite_cmd(update, SimpleNamespace(args=["5"]))
+            self.assertIn("already", update.effective_message.reply_text.await_args[0][0])
+
+            bot.INVITED.clear()
+            bot.ALLOWED_USER_IDS.discard(5)
+            bot.load_invited()  # as after a restart
+            self.assertEqual(bot.INVITED, {5: 1})
+            self.assertIn(5, bot.ALLOWED_USER_IDS)
+
+    async def test_invited_handle_is_taken_by_its_holder_on_first_contact(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+            bot, "INVITED_PATH", os.path.join(tmp, "invited.json")
+        ), mock.patch.object(bot, "INVITED", {}), mock.patch.object(
+            bot, "INVITED_HANDLES", {}
+        ), mock.patch.object(bot, "ALLOWED_USER_IDS", {1}):
+            for arg in ("@abc", "@1abcde", "@abc-def"):
+                update = fake_update("/invite")
+                await bot.invite_cmd(update, SimpleNamespace(args=[arg]))
+                self.assertIn("/invite", update.effective_message.reply_text.await_args[0][0], arg)
+            self.assertEqual(bot.INVITED_HANDLES, {})
+
+            await bot.invite_cmd(fake_update("/invite"), SimpleNamespace(args=["@Some_Reader"]))
+            self.assertEqual(bot.INVITED_HANDLES, {"some_reader": 1})
+            bot.INVITED_HANDLES.clear()
+            bot.load_invited()  # a pending handle survives a restart
+            self.assertEqual(bot.INVITED_HANDLES, {"some_reader": 1})
+
+            other = SimpleNamespace(effective_user=SimpleNamespace(id=6, username="someone_else"))
+            await bot.claim_invited_handle(other, None)
+            self.assertNotIn(6, bot.ALLOWED_USER_IDS)
+
+            holder = SimpleNamespace(effective_user=SimpleNamespace(id=7, username="SOME_reader"))
+            await bot.claim_invited_handle(holder, None)
+            self.assertIn(7, bot.ALLOWED_USER_IDS)
+            self.assertEqual(bot.INVITED_HANDLES, {})
+
+            bot.INVITED.clear()
+            bot.load_invited()  # bound to the id from now on
+            self.assertEqual((bot.INVITED, bot.INVITED_HANDLES), ({7: 1}, {}))
+
+    async def test_picked_contacts_get_access(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+            bot, "INVITED_PATH", os.path.join(tmp, "invited.json")
+        ), mock.patch.object(bot, "INVITED", {}), mock.patch.object(
+            bot, "INVITED_HANDLES", {}
+        ), mock.patch.object(bot, "ALLOWED_USER_IDS", {1}):
+            update = fake_update("")
+            update.effective_message.users_shared = SimpleNamespace(
+                users=[SimpleNamespace(user_id=8), SimpleNamespace(user_id=1)]
+            )
+            await bot.invite_shared(update, None)
+            self.assertEqual(bot.ALLOWED_USER_IDS, {1, 8})
+            reply = update.effective_message.reply_text.await_args
+            self.assertIn("already", reply[0][0])
+            self.assertIsInstance(reply.kwargs["reply_markup"], bot.ReplyKeyboardRemove)
 
 
 if __name__ == "__main__":

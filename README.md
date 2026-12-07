@@ -28,7 +28,16 @@ Another telegram bot that provides interface to INPX-based libraries
 /dump              the whole catalog as CSV parts
 /ask <request>     LLM search in your own words (if configured)
 /lang              choose the language (English or Russian)
+/invite            give another Telegram user access: pick a contact, or give an id or @username
 ```
+
+Any allowed user can `/invite` someone: `/invite` alone shows a button that opens
+Telegram's contact picker; `/invite 123456` takes a numeric Telegram id. The Bot API
+cannot look a user up by username, so `/invite @name` waits: whoever holds that
+username when they first write to the bot gets access, tied to their id from then on.
+Invited users and pending usernames are kept in `invited_users.json` next to
+`user_lang.json` (see below), with the id of who invited them; delete an entry there
+and restart the bot to take access away.
 
 Result lists show each edition's language and format, e.g. `[en fb2]`. When `/find`
 finds nothing and `/ask` is configured, a button offers to ask the LLM instead.

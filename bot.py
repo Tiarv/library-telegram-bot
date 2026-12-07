@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+import json
 import os
 import re
 import secrets
@@ -21,7 +22,16 @@ import inpx_common
 import llm_search
 import search_index
 from telegram.error import BadRequest, NetworkError, RetryAfter, TelegramError
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, BotCommand
+from telegram import (
+    BotCommand,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    KeyboardButton,
+    KeyboardButtonRequestUsers,
+    ReplyKeyboardMarkup,
+    ReplyKeyboardRemove,
+    Update,
+)
 from i18n import t
 from telegram.constants import ChatAction, ParseMode
 from telegram.helpers import effective_message_type
@@ -47,6 +57,15 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 ALLOWED_USER_IDS: set[int] = set()
 INPX_FILES: list[str] = []
 BOT_TOKEN: str | None = None
+# Users let in with /invite (invitee id -> inviter id), kept next to
+# user_lang.json and added to ALLOWED_USER_IDS at startup. The Bot API
+# cannot look up a user by @username, so an invited handle (lowercased ->
+# inviter id) waits until its holder first writes to the bot.
+INVITED_PATH = os.path.join(os.path.dirname(i18n.USER_LANG_PATH), "invited_users.json")
+INVITED: dict[int, int] = {}
+INVITED_HANDLES: dict[str, int] = {}
+# Telegram usernames: 5-32 letters, digits and underscores, starting with a letter.
+USERNAME_RE = re.compile(r"@?([A-Za-z][A-Za-z0-9_]{4,31})")
 # Set in post_init before the first update is handled: a bot always has
 # a username, so the result list may deep-link unconditionally.
 BOT_USERNAME: str | None = None
@@ -293,6 +312,26 @@ def load_config() -> None:
         len(INPX_FILES),
         f"via {LLM_CONFIG.model}" if LLM_CONFIG else "off",
     )
+
+
+def load_invited() -> None:
+    """A damaged file stops the bot: the next /invite would overwrite it and drop everyone in it."""
+    try:
+        with open(INVITED_PATH, encoding="utf-8") as f:
+            raw = json.load(f)
+    except FileNotFoundError:
+        return
+    INVITED.update({int(k): int(v) for k, v in raw["users"].items()})
+    INVITED_HANDLES.update({k.lower(): int(v) for k, v in raw["handles"].items()})
+    ALLOWED_USER_IDS.update(INVITED)
+
+
+def _save_invited(users: dict[int, int], handles: dict[str, int]) -> None:
+    tmp = INVITED_PATH + ".tmp"
+    os.makedirs(os.path.dirname(INVITED_PATH), exist_ok=True)
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump({"users": {str(k): v for k, v in users.items()}, "handles": handles}, f)
+    os.replace(tmp, INVITED_PATH)
 
 
 def load_llm_config(cfg) -> llm_search.Config | None:
@@ -1755,6 +1794,71 @@ async def lang_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await message.reply_text(t("lang_choose"), reply_markup=InlineKeyboardMarkup(buttons))
 
 
+def _invite_id(user_id: int, inviter: int) -> str:
+    """Let user_id in; returns the reply for the inviter."""
+    if user_id in ALLOWED_USER_IDS:
+        return t("invite_already", who=user_id)
+    # Saved before access is granted: an invite that would not survive a
+    # restart fails here (OSError -> error_handler) instead of silently.
+    _save_invited({**INVITED, user_id: inviter}, INVITED_HANDLES)
+    INVITED[user_id] = inviter
+    ALLOWED_USER_IDS.add(user_id)
+    logger.info("User %s invited user %s", inviter, user_id)
+    return t("invite_done", who=user_id)
+
+
+async def invite_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = update.effective_message
+    if message is None:
+        return
+    inviter = update.effective_user.id
+    arg = context.args[0] if len(context.args or []) == 1 else ""
+    handle = USERNAME_RE.fullmatch(arg)
+    if arg.isascii() and arg.isdigit() and int(arg) > 0:
+        await message.reply_text(_invite_id(int(arg), inviter))
+    elif handle:
+        name = handle[1].lower()
+        _save_invited(INVITED, {**INVITED_HANDLES, name: INVITED_HANDLES.get(name, inviter)})
+        INVITED_HANDLES.setdefault(name, inviter)
+        logger.info("User %s invited @%s", inviter, name)
+        await message.reply_text(t("invite_handle_done", handle="@" + handle[1]))
+    else:
+        # Telegram's own contact picker: its answer arrives as users_shared.
+        button = KeyboardButton(
+            t("invite_pick"),
+            request_users=KeyboardButtonRequestUsers(request_id=0, user_is_bot=False, max_quantity=10),
+        )
+        await message.reply_text(
+            t("invite_usage"),
+            reply_markup=ReplyKeyboardMarkup([[button]], resize_keyboard=True, one_time_keyboard=True),
+        )
+
+
+async def invite_shared(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = update.effective_message
+    replies = [_invite_id(u.user_id, update.effective_user.id) for u in message.users_shared.users]
+    await message.reply_text("\n".join(replies), reply_markup=ReplyKeyboardRemove())
+
+
+async def claim_invited_handle(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Runs before every handler: an invited @handle becomes its holder's id on first contact."""
+    user = update.effective_user
+    if user is None or not user.username:
+        return
+    inviter = INVITED_HANDLES.pop(user.username.lower(), None)
+    if inviter is None:
+        return
+    if user.id not in ALLOWED_USER_IDS:
+        INVITED[user.id] = inviter
+        ALLOWED_USER_IDS.add(user.id)
+    logger.info("User %s (@%s) took the invite of user %s", user.id, user.username, inviter)
+    try:
+        _save_invited(INVITED, INVITED_HANDLES)
+    except OSError as e:
+        # Access holds until restart; the handle is still in the file then.
+        logger.warning("Cannot save invited users to %s: %s", INVITED_PATH, e)
+
+
 async def lang_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     message = await _take_button(update)
     if message is None:
@@ -1814,7 +1918,7 @@ async def post_init(application: Application) -> None:
     # Only the "canonical" commands; aliases still work but won't be
     # suggested. Telegram picks the list by the client's language; English
     # is the default for every other one.
-    names = ["help", "find", "get", "info", "compare", "dump", "lang"]
+    names = ["help", "find", "get", "info", "compare", "dump", "lang", "invite"]
     if LLM_CONFIG is not None:
         names.append("ask")
     for lang in i18n.STRINGS:
@@ -1832,10 +1936,17 @@ async def post_init(application: Application) -> None:
     BOT_USERNAME = me.username
 
 
+class _Whitelisted(filters.MessageFilter):
+    """Reads ALLOWED_USER_IDS on every update, so an /invite works at once."""
+
+    def filter(self, message) -> bool:
+        return message.from_user is not None and message.from_user.id in ALLOWED_USER_IDS
+
+
 def add_handlers(application: Application) -> None:
     # Only allow whitelisted users AND only in private chats
     private_filter = filters.ChatType.PRIVATE
-    allowed_users_filter = filters.User(user_id=ALLOWED_USER_IDS) & private_filter
+    allowed_users_filter = _Whitelisted() & private_filter
 
     application.add_handler(
         CommandHandler("start", start, filters=allowed_users_filter)
@@ -1882,10 +1993,16 @@ def add_handlers(application: Application) -> None:
     application.add_handler(CallbackQueryHandler(ask_llm_callback, pattern="^ask_llm:"))
     application.add_handler(CallbackQueryHandler(scan_callback, pattern="^scan:"))
     application.add_handler(CommandHandler("lang", lang_cmd, filters=allowed_users_filter))
+    application.add_handler(CommandHandler("invite", invite_cmd, filters=allowed_users_filter))
+    application.add_handler(
+        MessageHandler(filters.StatusUpdate.USERS_SHARED & allowed_users_filter, invite_shared)
+    )
     application.add_handler(CallbackQueryHandler(lang_callback, pattern="^lang:"))
 
     # Before everything else, so every handler replies in the user's language.
     application.add_handler(TypeHandler(Update, use_user_language), group=-2)
+    # Before that: an invited @handle's holder must pass the access filters.
+    application.add_handler(TypeHandler(Update, claim_invited_handle), group=-3)
 
     # Log every update
     application.add_handler(
@@ -1910,6 +2027,7 @@ def add_handlers(application: Application) -> None:
 
 def main() -> None:
     load_config()
+    load_invited()
     i18n.load_user_langs()
 
     application = (
