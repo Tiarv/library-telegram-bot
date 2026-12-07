@@ -43,14 +43,16 @@ def load_user_langs() -> None:
     try:
         with open(path, encoding="utf-8") as f:
             raw = json.load(f)
+        # A language whose file was removed falls back to the default.
+        langs = {int(uid): lang for uid, lang in raw.items() if lang in STRINGS}
     except FileNotFoundError:
         return
-    except (OSError, ValueError) as e:
+    # A hand-edited file of the wrong shape must not keep the bot from starting.
+    except (OSError, ValueError, AttributeError, TypeError) as e:
         logger.warning("Cannot read user languages from %s: %s", path, e)
         return
     USER_LANG.clear()
-    # A language whose file was removed falls back to the default.
-    USER_LANG.update({int(uid): lang for uid, lang in raw.items() if lang in STRINGS})
+    USER_LANG.update(langs)
 
 
 def set_user_lang(user_id: int, lang: str) -> None:

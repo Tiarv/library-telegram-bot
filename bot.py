@@ -73,6 +73,9 @@ ASK_BUSY: set[tuple[int, int]] = set()
 # (chat_id, user_id) -> (token, query) of the last empty /find, for its
 # "ask the AI" button: callback_data is limited to 64 bytes.
 PENDING_ASK: dict[tuple[int, int], tuple[str, str]] = {}
+# (chat_id, user_id) -> (token, query, show_all) of the last /find the index
+# could not answer, for its "search anyway" button.
+PENDING_SCAN: dict[tuple[int, int], tuple[str, str, bool]] = {}
 
 # ebook-convert is CPU- and memory-hungry: never run two at once.
 CONVERT_LOCK = asyncio.Lock()
@@ -368,7 +371,7 @@ def _with_languages(matches: list[dict]) -> list[dict]:
     return matches
 
 
-def search_in_inpx_records(pattern: str, max_collect: int = 100):
+def search_in_inpx_records(pattern: str, max_collect: int = 100, scan: bool = True):
     """
     Plain case-insensitive substring search in raw INPX lines.
 
@@ -388,7 +391,8 @@ def search_in_inpx_records(pattern: str, max_collect: int = 100):
     versions of the catalogs. Without a usable index (not built yet, or
     built from another catalog list), or when every word is shorter than
     the index can look up, the catalogs are scanned whole instead, which
-    takes seconds.
+    takes seconds; with scan=False the function returns None instead, so
+    the caller can ask the user first.
 
     Returns (matches, truncated, failed); truncated is True only when the
     catalogs hold more than max_collect matching records, and failed
@@ -411,6 +415,8 @@ def search_in_inpx_records(pattern: str, max_collect: int = 100):
         # The index leaves out catalogs missing now; name them like the scan does.
         failed = [os.path.basename(p) for p in INPX_FILES if not os.path.isfile(p)]
         return _with_languages(indexed[0]), indexed[1], failed
+    if not scan:
+        return None
 
     for inpx_path in INPX_FILES:
         if not os.path.isfile(inpx_path):
@@ -1014,6 +1020,16 @@ async def check_inpx(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         await message.reply_text(t("find_need_positive"))
         return
 
+    await _search_and_reply(update, message, pattern, show_all, scan=False)
+
+
+async def _search_and_reply(update: Update, message, pattern: str, show_all: bool,
+                            scan: bool) -> None:
+    """
+    Run a /find search and send its results. With scan=False a search the
+    index cannot answer is not run: the user is told why and chooses with
+    two buttons whether to scan the catalogs instead (see scan_callback).
+    """
     # A missing catalog (disk not mounted) or an unreadable one (e.g.
     # being replaced on disk right now) is not "not found" — the check
     # below is False for both. It opens every catalog, so it runs in a
@@ -1029,11 +1045,28 @@ async def check_inpx(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     partial = t("partial_catalog", names=", ".join(missing)) if missing else ""
     await message.reply_text(partial + t("searching", query=shown))
 
-    matches, truncated, failed = await asyncio.to_thread(
-        search_in_inpx_records,
-        pattern,
-        MAX_MATCH_COLLECT,
+    found = await asyncio.to_thread(
+        search_in_inpx_records, pattern, MAX_MATCH_COLLECT, scan=scan
     )
+    key = _cache_key_from_update(update)
+    if found is None:
+        # The scan takes seconds to minutes and lists books by other rules
+        # (see search_in_inpx_records): the user decides.
+        positive, _ = inpx_common.tokenize_query(pattern)
+        short = all(len(w) < search_index.MIN_INDEXED_LEN for w in positive)
+        token = secrets.token_hex(4)
+        if key is not None:
+            PENDING_SCAN[key] = (token, pattern, show_all)
+        markup = InlineKeyboardMarkup([[
+            InlineKeyboardButton(t("scan_proceed"), callback_data=f"scan:go:{token}"),
+            InlineKeyboardButton(t("scan_cancel"), callback_data=f"scan:no:{token}"),
+        ]])
+        await message.reply_text(
+            t("scan_short_words" if short else "scan_no_index") + t("scan_slow"),
+            reply_markup=markup,
+        )
+        return
+    matches, truncated, failed = found
 
     # A catalog that broke during the scan (e.g. overwritten in place) or
     # vanished after the availability check must not make a partial result
@@ -1045,7 +1078,6 @@ async def check_inpx(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 
     if not matches:
         # Typed /get n must not reach back into an older search.
-        key = _cache_key_from_update(update)
         markup = None
         if key is not None:
             MATCH_CACHE.pop(key, None)
@@ -1062,7 +1094,6 @@ async def check_inpx(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     total_matches = len(matches)
 
     search_id = secrets.token_hex(4)
-    key = _cache_key_from_update(update)
     if key is not None:
         MATCH_CACHE[key] = (matches, truncated, search_id)
 
@@ -1080,7 +1111,8 @@ async def check_inpx(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         )
 
         await message.reply_text(
-            t("found_many", total=total_matches),
+            # A cut search's count is only a lower bound.
+            t("found_many", total=f"{total_matches}+" if truncated else total_matches),
             reply_markup=keyboard,
         )
         return
@@ -1294,6 +1326,69 @@ async def ask_llm_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     await run_ask(message, key, pending[1])
 
 
+async def scan_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """The "search anyway" / "cancel" buttons of a /find the index could not answer."""
+    message = await _take_button(update)
+    if message is None:
+        return
+    key = _cache_key_from_update(update)
+    pending = PENDING_SCAN.get(key) if key is not None else None
+    # "scan:go:<token>" or "scan:no:<token>"
+    _, choice, token = ((update.callback_query.data or "") + "::").split(":")[:3]
+    if not pending or pending[0] != token:
+        await message.reply_text(t("ask_stale"))
+        return
+    del PENDING_SCAN[key]
+    if choice != "go":
+        await message.reply_text(t("scan_cancelled"))
+        return
+    _, pattern, show_all = pending
+    await _search_and_reply(update, message, pattern, show_all, scan=True)
+
+
+async def _last_matches(update: Update, message, *indexes: int) -> list[dict] | None:
+    """
+    The user's last search results for /get, /info and /compare, or None
+    after telling the user why these 1-based indexes cannot be used.
+    """
+    key = _cache_key_from_update(update)
+    cached = MATCH_CACHE.get(key) if key is not None else None
+    if cached is None:
+        await message.reply_text(t("search_first"))
+        return None
+    matches = cached[0]
+    if not all(1 <= i <= len(matches) for i in indexes):
+        await message.reply_text(t("no_such_index", total=len(matches)))
+        return None
+    return matches
+
+
+async def _send_temp_file(message, path: str, filename: str, caption: str,
+                          fail_text: str) -> None:
+    """
+    Upload a temp file as a document and delete it, whatever happens.
+    Refuses what Telegram would reject as too big. The file is read in a
+    worker thread (PTB would read a file object on the event loop and
+    freeze every other user), and the send is retried once like every send.
+    """
+    try:
+        size = os.path.getsize(path)
+        if size > TELEGRAM_DOC_LIMIT_BYTES:
+            await message.reply_text(_too_big_text(size))
+            return
+        with open(path, "rb") as f:
+            data = await asyncio.to_thread(f.read)
+        await _send_with_one_retry(
+            lambda: message.reply_document(document=data, filename=filename, caption=caption)
+        )
+    except Exception as e:
+        logger.error("Failed to send %s as %s: %s", path, filename, e)
+        await message.reply_text(fail_text)
+    finally:
+        with contextlib.suppress(OSError):
+            os.remove(path)
+
+
 async def pickfmt(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     message = update.effective_message
     if message is None:
@@ -1317,17 +1412,9 @@ async def pickfmt(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await message.reply_text(t("get_bad_format"))
         return
 
-    key = _cache_key_from_update(update)
-    cached = MATCH_CACHE.get(key) if key is not None else None
-    if cached is None:
-        await message.reply_text(t("search_first"))
+    matches = await _last_matches(update, message, index)
+    if matches is None:
         return
-
-    matches = cached[0]
-    if not 1 <= index <= len(matches):
-        await message.reply_text(t("no_such_index", total=len(matches)))
-        return
-
     match = matches[index - 1]
 
     # Determine original format from match["ext"]
@@ -1351,29 +1438,13 @@ async def pickfmt(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             await message.reply_text(t("extract_failed"))
             return
 
-        try:
-            # PTB reads file objects on the event loop; read in a worker
-            # thread so a big book does not freeze every other user.
-            with open(tmp_book_path, "rb") as f:
-                data = await asyncio.to_thread(f.read)
-            await message.reply_document(
-                document=data,
-                filename=send_name or os.path.basename(tmp_book_path),
-                caption=build_safe_caption(t("caption_original"), match),
-            )
-        except Exception as e:
-            logger.error(
-                "Failed to send original book file %s (pickfmt): %s",
-                tmp_book_path,
-                e,
-            )
-            await message.reply_text(t("send_failed"))
-        finally:
-            try:
-                os.remove(tmp_book_path)
-            except OSError:
-                pass
-
+        await _send_temp_file(
+            message,
+            tmp_book_path,
+            send_name or os.path.basename(tmp_book_path),
+            build_safe_caption(t("caption_original"), match),
+            t("send_failed"),
+        )
         return
 
     # Otherwise: convert to requested format. A request waiting for the lock
@@ -1392,33 +1463,13 @@ async def pickfmt(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await message.reply_text(t("convert_failed", fmt=target_format.upper()))
         return
 
-    try:
-        size = os.path.getsize(tmp_out_path)
-        if size > TELEGRAM_DOC_LIMIT_BYTES:
-            await message.reply_text(_too_big_text(size))
-            return
-        with open(tmp_out_path, "rb") as f:
-            data = await asyncio.to_thread(f.read)
-        await message.reply_document(
-            document=data,
-            filename=send_name or os.path.basename(tmp_out_path),
-            caption=build_safe_caption(
-                t("caption_converted", fmt=target_format.upper()), match
-            ),
-        )
-    except Exception as e:
-        logger.error(
-            "Failed to send converted file %s (pickfmt, %s): %s",
-            tmp_out_path,
-            target_format,
-            e,
-        )
-        await message.reply_text(t("converted_send_failed", fmt=target_format.upper()))
-    finally:
-        try:
-            os.remove(tmp_out_path)
-        except OSError:
-            pass
+    await _send_temp_file(
+        message,
+        tmp_out_path,
+        send_name or os.path.basename(tmp_out_path),
+        build_safe_caption(t("caption_converted", fmt=target_format.upper()), match),
+        t("converted_send_failed", fmt=target_format.upper()),
+    )
 
 
 async def info_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1439,17 +1490,9 @@ async def info_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await message.reply_text(t("info_index_not_number"))
         return
 
-    key = _cache_key_from_update(update)
-    cached = MATCH_CACHE.get(key) if key is not None else None
-    if cached is None:
-        await message.reply_text(t("search_first"))
+    matches = await _last_matches(update, message, index)
+    if matches is None:
         return
-
-    matches = cached[0]
-    if not 1 <= index <= len(matches):
-        await message.reply_text(t("no_such_index", total=len(matches)))
-        return
-
     match = matches[index - 1]
 
     fields = match["fields"]
@@ -1520,18 +1563,9 @@ async def compare_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         await message.reply_text(t("compare_not_numbers"))
         return
 
-    key = _cache_key_from_update(update)
-    cached = MATCH_CACHE.get(key) if key is not None else None
-    if cached is None:
-        await message.reply_text(t("search_first"))
+    matches = await _last_matches(update, message, idx1, idx2)
+    if matches is None:
         return
-
-    matches = cached[0]
-    total = len(matches)
-    if not (1 <= idx1 <= total) or not (1 <= idx2 <= total):
-        await message.reply_text(t("no_such_index", total=total))
-        return
-
     match1 = matches[idx1 - 1]
     match2 = matches[idx2 - 1]
 
@@ -1846,6 +1880,7 @@ def add_handlers(application: Application) -> None:
         )
     )
     application.add_handler(CallbackQueryHandler(ask_llm_callback, pattern="^ask_llm:"))
+    application.add_handler(CallbackQueryHandler(scan_callback, pattern="^scan:"))
     application.add_handler(CommandHandler("lang", lang_cmd, filters=allowed_users_filter))
     application.add_handler(CallbackQueryHandler(lang_callback, pattern="^lang:"))
 

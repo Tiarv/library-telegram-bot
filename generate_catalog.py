@@ -67,6 +67,8 @@ def save_catalog_meta(meta: Dict[str, Any]) -> None:
         )
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(meta, f, ensure_ascii=False, indent=2)
+            f.flush()
+            os.fsync(f.fileno())  # on disk before the rename, like the parts it lists
         os.chmod(tmp_path, 0o640)
         os.replace(tmp_path, CATALOG_META_PATH)
         tmp_path = None
@@ -278,6 +280,10 @@ def generate_catalog_parts(
                     writer.writerow(row)
                     count += 1
                     row = next(rows, None)
+            # On disk before the rename: after a crash the metadata must not
+            # list empty parts, which would count as valid until a catalog changes.
+            with open(tmp_zip_path, "rb") as f:
+                os.fsync(f.fileno())
             os.chmod(tmp_zip_path, 0o640)
             part_path = os.path.join(
                 CACHE_DIR, inpx_common.catalog_part_name(index, generation_stamp)

@@ -45,8 +45,10 @@ is kept per user in `user_lang.json` (in systemd's state directory,
 a catalog or one of its archives changed. For ~2 M catalog records it takes about
 4 minutes and 1.1 GB of disk. After a catalog changed, searches use the old index until
 the next run rebuilds it (records added since show up then). Until it is first built, or
-after the list of catalogs changed, searches scan the catalogs instead: same results
-without the rules below, but seconds per search.
+after the list of catalogs changed, and for queries whose words are all shorter than
+3 letters, `/find` says why the index cannot answer and offers to scan the catalogs
+instead: same results without the rules below, but seconds per search. `/ask` scans
+without asking.
 
 What the index holds:
 
@@ -137,7 +139,7 @@ mostly page cache of the index it writes; the bot itself is limited to 1 GB.
 ```
 $ cd library-telegram-bot.git && git pull
 # rebuilds the search index if the new code changed its format; until then
-# searches scan the catalogs (seconds each, /ask may time out)
+# searches need a catalog scan (seconds each, /find asks first, /ask may time out)
 # systemctl start generate-catalog.service
 # systemctl restart library.service
 ```

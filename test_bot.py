@@ -653,7 +653,80 @@ class ShowAllFlag(unittest.IsolatedAsyncioTestCase):
                 bot, "search_in_inpx_records", return_value=([], False, [])
             ) as search:
                 await bot.check_inpx(update, SimpleNamespace(args=["--all", "lem"]))
-        search.assert_called_once_with("lem", bot.MAX_MATCH_COLLECT)
+        search.assert_called_once_with("lem", bot.MAX_MATCH_COLLECT, scan=False)
+
+
+class ScanNeedsConsent(unittest.IsolatedAsyncioTestCase):
+    """A search the index cannot answer is only scanned when the user says so."""
+
+    def setUp(self):
+        for patcher in (
+            mock.patch.object(bot, "ALLOWED_USER_IDS", {1}),
+            mock.patch.dict(bot.PENDING_SCAN, clear=True),
+            mock.patch.dict(bot.MATCH_CACHE, clear=True),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        patcher = mock.patch.object(
+            bot, "INPX_FILES", [_tiny_inpx(os.path.join(self.tmp.name, "lib.inpx"))]
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    async def offer(self, query):
+        """Send `query`; return the buttons' callback data and the warning."""
+        update = fake_update(query)
+        with mock.patch.object(bot, "search_in_inpx_records", return_value=None) as search:
+            await bot.check_inpx(update, SimpleNamespace(args=None))
+        self.assertEqual(search.call_args.kwargs, {"scan": False})
+        reply = update.effective_message.reply_text.await_args
+        buttons = reply[1]["reply_markup"].inline_keyboard[0]
+        return [b.callback_data for b in buttons], reply[0][0]
+
+    async def test_short_words_are_explained_and_scanned_on_request(self):
+        (go, _), warning = await self.offer("ли -fb2")
+        self.assertIn("shorter than 3 letters", warning)
+        with mock.patch.object(
+            bot, "search_in_inpx_records", return_value=([], False, [])
+        ) as search:
+            await bot.scan_callback(fake_callback(go), None)
+            await bot.scan_callback(fake_callback(go), None)  # used up
+        search.assert_called_once_with("ли -fb2", bot.MAX_MATCH_COLLECT, scan=True)
+
+    async def test_missing_index_is_explained_and_cancel_scans_nothing(self):
+        (_, cancel), warning = await self.offer("solaris")
+        self.assertIn("index is not ready", warning)
+        update = fake_callback(cancel)
+        with mock.patch.object(bot, "search_in_inpx_records", side_effect=AssertionError):
+            await bot.scan_callback(update, None)
+        self.assertEqual(update.effective_message.reply_text.await_args[0][0], "Search cancelled.")
+
+    async def test_button_of_an_older_search_scans_nothing(self):
+        (go, _), _ = await self.offer("solaris")
+        await self.offer("lem")
+        update = fake_callback(go)
+        with mock.patch.object(bot, "search_in_inpx_records", side_effect=AssertionError):
+            await bot.scan_callback(update, None)
+        self.assertIn("out of date", update.effective_message.reply_text.await_args[0][0])
+
+
+class CutSearchCount(unittest.IsolatedAsyncioTestCase):
+    async def test_count_of_a_cut_search_is_not_shown_as_exact(self):
+        self.addCleanup(bot.MATCH_CACHE.clear)
+        many = [{"title": f"t{i}", "container_relpath": "a.zip", "lib_id": str(i)}
+                for i in range(bot.CHECK_CONFIRM_THRESHOLD + 1)]
+        with tempfile.TemporaryDirectory() as tmp:
+            for truncated, shown in ((True, f"Found {len(many)}+ "), (False, f"Found {len(many)} ")):
+                update = fake_update("lem")
+                with mock.patch.object(
+                    bot, "INPX_FILES", [_tiny_inpx(os.path.join(tmp, "lib.inpx"))]
+                ), mock.patch.object(
+                    bot, "search_in_inpx_records", return_value=(many, truncated, [])
+                ):
+                    await bot.check_inpx(update, SimpleNamespace(args=None))
+                self.assertIn(shown, update.effective_message.reply_text.await_args[0][0])
 
 
 class TooBig(unittest.IsolatedAsyncioTestCase):
@@ -698,6 +771,25 @@ class SendOriginalBook(unittest.IsolatedAsyncioTestCase):
         # event loop, freezing every user for the whole disk read
         self.assertEqual(sent["document"], b"hello book!")
         self.assertEqual(sent["filename"], "100.fb2")
+
+    async def test_network_error_is_retried_and_the_temp_file_removed(self):
+        bot.MATCH_CACHE[(1, 1)] = ([{"ext": "fb2"}], False, "aaaaaaaa")
+        self.addCleanup(bot.MATCH_CACHE.clear)
+        with tempfile.TemporaryDirectory() as tmp:
+            book = os.path.join(tmp, "100.fb2")
+            with open(book, "wb") as f:
+                f.write(b"hello book!")
+            update = fake_update("/get 1")
+            update.effective_message.reply_document = mock.AsyncMock(
+                side_effect=[NetworkError("blip"), None]
+            )
+            with mock.patch.object(
+                bot, "extract_book_for_match", return_value=(book, "100.fb2")
+            ), mock.patch.object(bot, "SEND_RETRY_DELAY_SECONDS", 0):
+                await bot.pickfmt(update, SimpleNamespace(args=["1"]))
+            self.assertFalse(os.path.exists(book))
+        self.assertEqual(update.effective_message.reply_document.await_count, 2)
+        update.effective_message.reply_text.assert_not_awaited()
 
 
 class Access(unittest.IsolatedAsyncioTestCase):
@@ -1323,6 +1415,18 @@ class Languages(unittest.IsolatedAsyncioTestCase):
             await bot.use_user_language(update, None)
             await bot.info_cmd(update, SimpleNamespace(args=[]))
             self.assertIn("Использование", update.effective_message.reply_text.await_args[0][0])
+
+    def test_malformed_language_file_does_not_stop_the_bot(self):
+        import i18n
+        for content in ('{"me": "ru"}', '["ru"]', '{"1": ["ru"]}'):
+            with self.subTest(content=content), tempfile.TemporaryDirectory() as tmp:
+                path = os.path.join(tmp, "langs.json")
+                with open(path, "w") as f:
+                    f.write(content)
+                with mock.patch.object(i18n, "USER_LANG_PATH", path), \
+                        mock.patch.object(i18n, "USER_LANG", {2: "ru"}):
+                    i18n.load_user_langs()
+                    self.assertEqual(i18n.USER_LANG, {2: "ru"})
 
 
 if __name__ == "__main__":
