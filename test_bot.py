@@ -1109,13 +1109,41 @@ class LongText(unittest.IsolatedAsyncioTestCase):
 
 
 class DisplayCap(unittest.IsolatedAsyncioTestCase):
-    async def test_results_hidden_by_display_cap_are_noted(self):
+    async def press_next(self, data):
+        query = SimpleNamespace(
+            from_user=SimpleNamespace(id=1), data=data,
+            message=SimpleNamespace(reply_text=mock.AsyncMock()),
+            answer=mock.AsyncMock(), edit_message_reply_markup=mock.AsyncMock(),
+        )
+        update = SimpleNamespace(callback_query=query, effective_chat=SimpleNamespace(id=1),
+                                 effective_user=SimpleNamespace(id=1))
+        with mock.patch.object(bot, "ALLOWED_USER_IDS", {1}):
+            await bot.next_results_callback(update, None)
+        return query.message.reply_text.await_args
+
+    async def test_next_button_pages_through_the_whole_list(self):
+        matches = [{"author": "Lem", "title": f"Book{i}", "ext": "fb2"} for i in range(1, 6)]
+        bot.MATCH_CACHE[(1, 1)] = (matches, False, "aaaaaaaa")
+        self.addCleanup(bot.MATCH_CACHE.clear)
         message = SimpleNamespace(reply_text=mock.AsyncMock())
-        matches = [{"author": "Lem", "title": "Solaris", "ext": "fb2"}] * 5
-        with mock.patch.object(bot, "MAX_MATCH_DISPLAY", 2):
+        with mock.patch.multiple(bot, MAX_MATCH_DISPLAY=2, BOT_USERNAME="testbot"):
             await bot.send_matches_list(message, matches, False, "aaaaaaaa", header_prefix="Matches")
-        header = message.reply_text.await_args_list[0].args[0]
-        self.assertIn("Only the first 2", header)
+            sent = message.reply_text.await_args
+            pages = []
+            while True:
+                text, markup = sent.args[0], sent.kwargs["reply_markup"]
+                pages.append(([i for i in range(1, 6) if f"Book{i} " in text], text))
+                if markup is None:
+                    break
+                sent = await self.press_next(markup.inline_keyboard[0][0].callback_data)
+
+            self.assertEqual([p[0] for p in pages], [[1, 2], [3, 4], [5]])
+            self.assertIn("Shown here: 3–4", pages[1][1])
+            self.assertIn(">3)</a>", pages[1][1])  # numbered as in the whole list, for /get
+
+            # A button of an older search, or a forged start, lists nothing.
+            for data in ("next:bbbbbbbb:2", "next:aaaaaaaa:5", "next:aaaaaaaa:x", "next:aaaaaaaa:²"):
+                self.assertIn("unavailable", (await self.press_next(data)).args[0], data)
 
 
 class Dedupe(unittest.TestCase):

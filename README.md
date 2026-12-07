@@ -41,7 +41,8 @@ stop the bot, delete the entry there, then start the bot: a running bot rewrites
 whole file on every invite, which would bring a deleted entry back.
 
 Result lists show each edition's language and format, e.g. `[en fb2]`. When `/find`
-finds nothing and `/ask` is configured, a button offers to ask the LLM instead.
+finds nothing and `/ask` is configured, a button offers to ask the LLM instead. A list
+longer than `max_match_display` (250) ends with a "Next" button for the following ones.
 
 Replies are in English until a user picks another language with `/lang`; the choice
 is kept per user in `user_lang.json` (in systemd's state directory,

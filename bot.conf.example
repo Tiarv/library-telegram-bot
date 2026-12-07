@@ -13,8 +13,8 @@ inpx_files =
     "/path/to/library/catalog.inpx",
     "/path/to/another/library.inpx"
 
-max_match_collect = 1000
-max_match_display = 500
+max_match_collect = 9999
+max_match_display = 250
 check_confirm_threshold = 20
 search_results_message_delay_seconds = 2.0
 

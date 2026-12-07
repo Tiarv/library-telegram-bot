@@ -103,8 +103,8 @@ CACHE_DIR = inpx_common.CACHE_DIR
 CATALOG_META_PATH = inpx_common.CATALOG_META_PATH
 SEARCH_INDEX_PATH = inpx_common.SEARCH_INDEX_PATH
 
-MAX_MATCH_COLLECT = 1000
-MAX_MATCH_DISPLAY = 500
+MAX_MATCH_COLLECT = 9999
+MAX_MATCH_DISPLAY = 250
 
 # Telegram's hard limit for one message.
 TELEGRAM_MAX_MESSAGE_LEN = 4096
@@ -809,7 +809,7 @@ async def _send_with_one_retry(send) -> None:
         await send()
 
 
-async def _send_html_chunk(message, text_html: str) -> None:
+async def _send_html_chunk(message, text_html: str, reply_markup=None) -> None:
     """
     Send one HTML message of a result list. Never slices HTML markup: if
     a chunk is somehow over Telegram's hard limit (a bug elsewhere), fall
@@ -828,7 +828,9 @@ async def _send_html_chunk(message, text_html: str) -> None:
         text, kwargs = html.unescape(text_html)[: TELEGRAM_MAX_MESSAGE_LEN - 1], {}
 
     async def send() -> None:
-        await message.reply_text(text, disable_web_page_preview=True, **kwargs)
+        await message.reply_text(
+            text, disable_web_page_preview=True, reply_markup=reply_markup, **kwargs
+        )
 
     try:
         await _send_with_one_retry(send)
@@ -882,8 +884,14 @@ async def send_matches_list(
     truncated: bool,
     search_id: str,
     header_prefix: str,
+    start: int = 0,
 ) -> None:
+    """
+    Send matches[start:start + MAX_MATCH_DISPLAY], numbered as in the whole
+    list; when more follow, the last message gets a "next" button for them.
+    """
     total_matches = len(matches)
+    end = min(start + MAX_MATCH_DISPLAY, total_matches)
     continuation = t("continuation")
     withdrawn_mark = t("withdrawn_mark")
 
@@ -893,7 +901,7 @@ async def send_matches_list(
     line_budget = max(120, TELEGRAM_MAX_MESSAGE_LEN - len(continuation) - 80)
 
     lines: list[str] = []
-    for idx, rec in enumerate(matches[:MAX_MATCH_DISPLAY], start=1):
+    for idx, rec in enumerate(matches[start:end], start=start + 1):
         author = rec.get("author") or "<?>"
         title = rec.get("title") or "<?>"
         ext = (rec.get("ext") or "").strip() or "<?>"
@@ -932,8 +940,8 @@ async def send_matches_list(
     if truncated:
         header_plain += t("list_truncated", limit=MAX_MATCH_COLLECT)
     header_plain += ").\n"
-    if total_matches > MAX_MATCH_DISPLAY:
-        header_plain += t("list_only_first", limit=MAX_MATCH_DISPLAY)
+    if start > 0 or end < total_matches:
+        header_plain += t("list_range", first=start + 1, last=end)
 
     header = html.escape(header_plain)
 
@@ -962,7 +970,13 @@ async def send_matches_list(
 
     if current.strip():
         text_to_send = current if first_chunk else continuation + current
-        await _send_html_chunk(message, text_to_send)
+        markup = None
+        if end < total_matches:
+            markup = InlineKeyboardMarkup([[InlineKeyboardButton(
+                t("next_button", count=min(MAX_MATCH_DISPLAY, total_matches - end)),
+                callback_data=f"next:{search_id}:{end}",
+            )]])
+        await _send_html_chunk(message, text_to_send, markup)
 
 
 def dedupe_and_sort_matches(matches: list[dict]) -> list[dict]:
@@ -1236,6 +1250,24 @@ async def show_all_results_callback(
         search_id=search_id,
         header_prefix=t("header_all_matches"),
     )
+
+
+async def next_results_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """The "next" button under a list cut at MAX_MATCH_DISPLAY: "next:<search id>:<start>"."""
+    message = await _take_button(update)
+    if message is None:
+        return
+    key = _cache_key_from_update(update)
+    cached = MATCH_CACHE.get(key) if key is not None else None
+    _, search_id, start = ((update.callback_query.data or "") + "::").split(":")[:3]
+    # A button from an older search must not page through a newer one.
+    if not cached or cached[2] != search_id or not (start.isascii() and start.isdigit()) \
+            or not 0 < int(start) < len(cached[0]):
+        await message.reply_text(t("results_unavailable"))
+        return
+    matches, truncated, _ = cached
+    await send_matches_list(message, matches, truncated=truncated, search_id=search_id,
+                            header_prefix=t("header_matches"), start=int(start))
 
 
 def _ask_search(query: str) -> tuple[list[dict], bool]:
@@ -1990,6 +2022,7 @@ def add_handlers(application: Application) -> None:
             pattern="^show_all_results",
         )
     )
+    application.add_handler(CallbackQueryHandler(next_results_callback, pattern="^next:"))
     application.add_handler(CallbackQueryHandler(ask_llm_callback, pattern="^ask_llm:"))
     application.add_handler(CallbackQueryHandler(scan_callback, pattern="^scan:"))
     application.add_handler(CommandHandler("lang", lang_cmd, filters=allowed_users_filter))
