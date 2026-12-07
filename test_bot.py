@@ -12,6 +12,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 import bot
+import i18n
 import inpx_common
 from telegram.constants import ParseMode
 from telegram.error import NetworkError, RetryAfter, TimedOut
@@ -278,9 +279,13 @@ class DumpRetry(unittest.IsolatedAsyncioTestCase):
 class Caption(unittest.TestCase):
     def test_longest_caption_fits_telegram_limit(self):
         huge = {"author": "А" * 5000, "title": "Б" * 5000, "ext": "x" * 5000}
-        caption = bot.build_safe_caption("найдено (конвертировано в ABCDEFGHIJKL)", huge)
+        token = i18n.LANG.set("ru")
+        try:
+            caption = bot.build_safe_caption("найдено (конвертировано в ABCDEFGHIJKL)", huge)
+        finally:
+            i18n.LANG.reset(token)
         self.assertLessEqual(len(caption), 1024)
-        self.assertIn("author: ААА", caption)
+        self.assertIn("автор: ААА", caption)  # the labels too in the user's language
 
 
 class Search(unittest.TestCase):
@@ -796,7 +801,7 @@ class Access(unittest.IsolatedAsyncioTestCase):
     async def press_show_all(self, allowed_ids, button_id="aaaaaaaa", edit=None):
         query = SimpleNamespace(
             from_user=SimpleNamespace(id=1),
-            data=f"show_all_results:{button_id}",
+            data=f"next:{button_id}:0",  # the "show all" button
             message=SimpleNamespace(reply_text=mock.AsyncMock()),
             answer=mock.AsyncMock(),
             edit_message_reply_markup=edit or mock.AsyncMock(),
@@ -809,7 +814,7 @@ class Access(unittest.IsolatedAsyncioTestCase):
         with mock.patch.object(bot, "ALLOWED_USER_IDS", allowed_ids), mock.patch.object(
             bot, "send_matches_list", mock.AsyncMock()
         ) as send:
-            await bot.show_all_results_callback(update, None)
+            await bot.next_results_callback(update, None)
         return send, query
 
     async def test_only_allowed_users_can_press_show_all(self):

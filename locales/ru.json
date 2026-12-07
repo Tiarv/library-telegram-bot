@@ -25,7 +25,6 @@
   "list_truncated": "+, поиск остановлен на {limit}",
   "list_range": "Здесь показаны {first}–{last}.\n",
   "header_matches": "Совпадения",
-  "header_all_matches": "Все совпадения",
   "header_picked": "Подобрано",
 
   "find_empty_query": "Укажите поисковый запрос, например:\n  Азимов Роботы\n  Азимов Роботы epub\n",
@@ -80,6 +79,7 @@
   "convert_failed": "Запись найдена, но извлечь или преобразовать книгу в формат {fmt} не получилось :(",
   "caption_original": "найдено (оригинальный файл)",
   "caption_converted": "найдено (конвертировано в {fmt})",
+  "caption_book": "{prefix}\n(автор: {author}, название: {title}, формат: {ext})",
   "converted_send_failed": "Книга конвертирована в {fmt}, но ее не получилось отправить.",
 
   "info_usage": "Использование: /info <номер в поиске>",

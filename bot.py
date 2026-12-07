@@ -209,7 +209,7 @@ def _too_big_text(size: int) -> str:
 def build_safe_caption(prefix: str, match: dict) -> str:
     """
     Build a Telegram caption from match fields: prefix (e.g. 'found
-    (original file)'), then author, title and ext.
+    (original file)'), then author, title and ext, in the user's language.
 
     Every field is trimmed, so with the short prefixes used here the
     result stays under Telegram's 1024-character caption limit.
@@ -228,7 +228,7 @@ def build_safe_caption(prefix: str, match: dict) -> str:
     title = shorten(title, 400)
     ext = shorten(ext, 48)
 
-    return f"{prefix}\n(author: {author}, title: {title}, ext: {ext})"
+    return t("caption_book", prefix=prefix, author=author, title=title, ext=ext)
 
 
 def load_config() -> None:
@@ -1156,7 +1156,7 @@ async def _search_and_reply(update: Update, message, pattern: str, show_all: boo
                 [
                     InlineKeyboardButton(
                         text=t("show_all_button"),
-                        callback_data=f"show_all_results:{search_id}",
+                        callback_data=f"next:{search_id}:0",
                     )
                 ]
             ]
@@ -1224,35 +1224,11 @@ async def _take_button(update: Update):
     return message
 
 
-async def show_all_results_callback(
-    update: Update, context: ContextTypes.DEFAULT_TYPE
-) -> None:
-    message = await _take_button(update)
-    if message is None:
-        return
-    query = update.callback_query
-
-    key = _cache_key_from_update(update)
-    cached = _cached_matches(key)
-    # The button carries the id of the search it belongs to; a button from
-    # an older search must not list the newest results.
-    button_search_id = (query.data or "").partition(":")[2]
-    if not cached or not cached[0] or cached[2] != button_search_id:
-        await message.reply_text(t("results_unavailable"))
-        return
-
-    matches, truncated, search_id = cached
-    await send_matches_list(
-        message,
-        matches,
-        truncated=truncated,
-        search_id=search_id,
-        header_prefix=t("header_all_matches"),
-    )
-
-
 async def next_results_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """The "next" button under a list cut at MAX_MATCH_DISPLAY: "next:<search id>:<start>"."""
+    """
+    "next:<search id>:<start>": the "next" button under a list cut at
+    MAX_MATCH_DISPLAY, and with start 0 the "show all" button of a long search.
+    """
     message = await _take_button(update)
     if message is None:
         return
@@ -1261,7 +1237,7 @@ async def next_results_callback(update: Update, context: ContextTypes.DEFAULT_TY
     _, search_id, start = ((update.callback_query.data or "") + "::").split(":")[:3]
     # A button from an older search must not page through a newer one.
     if not cached or cached[2] != search_id or not (start.isascii() and start.isdigit()) \
-            or not 0 < int(start) < len(cached[0]):
+            or not 0 <= int(start) < len(cached[0]):
         await message.reply_text(t("results_unavailable"))
         return
     matches, truncated, _ = cached
@@ -2018,12 +1994,6 @@ def add_handlers(application: Application) -> None:
     )
     application.add_handler(
         CommandHandler("ask", ask_cmd, filters=allowed_users_filter)
-    )
-    application.add_handler(
-        CallbackQueryHandler(
-            show_all_results_callback,
-            pattern="^show_all_results",
-        )
     )
     application.add_handler(CallbackQueryHandler(next_results_callback, pattern="^next:"))
     application.add_handler(CallbackQueryHandler(ask_llm_callback, pattern="^ask_llm:"))
