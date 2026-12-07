@@ -999,10 +999,11 @@ class Convert(unittest.TestCase):
 
     def test_invalid_format_is_refused_before_extraction(self):
         with mock.patch.object(bot, "extract_book_for_match", side_effect=AssertionError):
-            self.assertEqual(
-                bot.extract_and_convert_to_format(self.match, "../evil"),
-                (None, None),
-            )
+            # doc and html: calibre has no writer for them; oeb: a folder.
+            for fmt in ("../evil", "doc", "html", "oeb"):
+                self.assertEqual(
+                    bot.extract_and_convert_to_format(self.match, fmt), (None, None), fmt
+                )
 
 
 class ResultList(unittest.IsolatedAsyncioTestCase):
@@ -1196,12 +1197,12 @@ class UnexpectedError(unittest.IsolatedAsyncioTestCase):
 
 
 class Wiring(unittest.TestCase):
-    def update(self, user_id, text="/find lem"):
+    def update(self, user_id, text="/find lem", kind="message"):
         app = bot.ApplicationBuilder().token("123:abc").build()
         entities = [{"type": "bot_command", "offset": 0, "length": len(text.split()[0])}]
         data = {
             "update_id": 1,
-            "message": {
+            kind: {
                 "message_id": 1,
                 "date": 0,
                 "chat": {"id": user_id, "type": "private"},
@@ -1212,8 +1213,8 @@ class Wiring(unittest.TestCase):
         }
         return app, bot.Update.de_json(data, app.bot)
 
-    def passing_handlers(self, user_id, text):
-        app, update = self.update(user_id, text)
+    def passing_handlers(self, user_id, text, kind="message"):
+        app, update = self.update(user_id, text, kind)
         with mock.patch.object(bot, "ALLOWED_USER_IDS", {1}):
             bot.add_handlers(app)
             # Group 0 is every handler that answers; group -1 only logs.
@@ -1226,6 +1227,11 @@ class Wiring(unittest.TestCase):
         for text in ("/find lem", "/get 1", "/info 1", "/dump", "/whatever", "lem"):
             self.assertEqual(self.passing_handlers(2, text), [], text)
             self.assertNotEqual(self.passing_handlers(1, text), [], text)
+
+    def test_edited_old_message_is_not_run_again(self):
+        # An edited "/get 3" would fetch #3 of the newest search, not its own.
+        for text in ("/get 3", "/dump", "lem"):
+            self.assertEqual(self.passing_handlers(1, text, "edited_message"), [], text)
 
     def test_allowed_user_ids_parsing(self):
         import configparser

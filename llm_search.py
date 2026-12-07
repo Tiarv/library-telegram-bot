@@ -251,6 +251,8 @@ class _TextExtractor(HTMLParser):
         self.skipping = 0
 
     def handle_starttag(self, tag, attrs):
+        if tag == "body":  # </head> may be left out: the body ends any skipping
+            self.skipping = 0
         if tag in self.SKIP:
             self.skipping += 1
 

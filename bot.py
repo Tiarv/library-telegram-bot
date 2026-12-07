@@ -118,10 +118,12 @@ SEARCH_RESULTS_MESSAGE_DELAY_SECONDS = 2.0
 # Pause before the one retry of a failed result-list message.
 SEND_RETRY_DELAY_SECONDS = 5.0
 
-# Allowed /get target formats: a short alphanumeric word. The value ends
-# up in a temp-file suffix and in a Telegram caption, so anything else is
-# rejected outright.
-TARGET_FORMAT_RE = re.compile(r"^[a-z0-9]{1,12}$")
+# Allowed /get target formats: the single-file formats calibre's ebook-convert
+# writes (it picks the writer by extension; no doc or html, and oeb is a folder).
+# The value also ends up in a temp-file suffix and in a Telegram caption.
+CONVERT_OUTPUT_FORMATS = frozenset(
+    "azw3 docx epub fb2 htmlz lit mobi pdb pdf rtf txt txtz zip".split()
+)
 EBOOK_CONVERT_TIMEOUT_SECONDS = 300
 
 # Source formats ebook-convert may read. The extension comes from the
@@ -508,7 +510,7 @@ def extract_and_convert_to_format(match: dict, target_format: str):
     Cleans up temp files on every path, including failures.
     """
     target_format = (target_format or "").strip().lstrip(".").lower()
-    if not TARGET_FORMAT_RE.match(target_format):
+    if target_format not in CONVERT_OUTPUT_FORMATS:
         logger.warning("Rejecting invalid target format %r", target_format)
         return None, None
 
@@ -1453,11 +1455,11 @@ async def pickfmt(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await message.reply_text(t("get_index_not_number"))
         return
 
-    # Optional format: must be a short alphanumeric word (it is used in
-    # a temp-file suffix and in the Telegram caption).
+    # Optional format: one calibre can write (it is also used in a
+    # temp-file suffix and in the Telegram caption).
     target_format_arg = context.args[1] if len(context.args) >= 2 else ""
     target_format = target_format_arg.strip().lstrip(".").lower()
-    if target_format and not TARGET_FORMAT_RE.match(target_format):
+    if target_format and target_format not in CONVERT_OUTPUT_FORMATS:
         await message.reply_text(t("get_bad_format"))
         return
 
@@ -1957,7 +1959,9 @@ class _Whitelisted(filters.MessageFilter):
 def add_handlers(application: Application) -> None:
     # Only allow whitelisted users AND only in private chats
     private_filter = filters.ChatType.PRIVATE
-    allowed_users_filter = _Whitelisted() & private_filter
+    # New messages only: an edited old "/get 3" would otherwise run against
+    # the newest search, and an edited "/dump" would send the catalog again.
+    allowed_users_filter = _Whitelisted() & private_filter & filters.UpdateType.MESSAGE
 
     application.add_handler(
         CommandHandler("start", start, filters=allowed_users_filter)

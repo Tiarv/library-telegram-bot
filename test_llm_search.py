@@ -256,6 +256,15 @@ class RecordLines(unittest.TestCase):
         self.assertTrue(llm_search.describe_record(3, SOLARIS).endswith("| ru | fb2"))
 
 
+class PageText(unittest.TestCase):
+    def test_body_text_is_kept_when_head_is_not_closed(self):
+        # HTML allows leaving out </head>; minified pages do.
+        text = llm_search.html_to_text(
+            "<html><head><title>T</title><script>x()</script><body><p>Roadside Picnic")
+        self.assertIn("Roadside Picnic", text)
+        self.assertNotIn("x()", text)
+
+
 class Ranking(unittest.TestCase):
     def test_the_book_itself_comes_before_namesakes_and_sequels(self):
         def rec(author, title):

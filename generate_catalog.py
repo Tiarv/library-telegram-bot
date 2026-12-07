@@ -53,14 +53,6 @@ CATALOG_VERSION = 4  # bump if CSV schema or what gets exported changes
 
 # --- INPX signatures / metadata ---
 
-def save_catalog_meta(meta: Dict[str, Any]) -> None:
-    """
-    Write catalog metadata atomically, on disk like the parts it lists.
-    Raises on failure: the caller must not clean up old parts after that.
-    """
-    inpx_common.write_json_atomic(CATALOG_META_PATH, meta)
-
-
 def catalog_cache_is_valid(
     meta: Dict[str, Any] | None, current_sigs: List[Dict[str, Any]]
 ) -> bool:
@@ -360,7 +352,9 @@ def regenerate(inpx_files: List[str]) -> None:
             "inpx_files": sigs,
             "parts": [os.path.basename(p) for p in part_paths],
         }
-        save_catalog_meta(meta)
+        # Atomic and on disk like the parts it lists; raises on failure, so
+        # old parts are only cleaned up after it worked.
+        inpx_common.write_json_atomic(CATALOG_META_PATH, meta)
     except BaseException:
         # Failed run: remove only what it wrote, so the previous catalog
         # stays complete and failed runs do not pile up on disk.
