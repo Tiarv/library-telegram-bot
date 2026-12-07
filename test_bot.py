@@ -1062,6 +1062,13 @@ class UnexpectedError(unittest.IsolatedAsyncioTestCase):
         allowed.effective_message.reply_text.assert_awaited_once()
         stranger.effective_message.reply_text.assert_not_awaited()
 
+    async def test_failed_telegram_send_is_not_announced_twice(self):
+        context = SimpleNamespace(error=bot.BadRequest("refused"))
+        with mock.patch.object(bot, "ALLOWED_USER_IDS", {1}):
+            update = fake_update("/find x")
+            await bot.error_handler(update, context)
+        update.effective_message.reply_text.assert_not_awaited()
+
 
 class Wiring(unittest.TestCase):
     def update(self, user_id, text="/find lem"):

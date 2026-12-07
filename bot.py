@@ -1837,6 +1837,10 @@ async def log_any_update(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
 async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
     logger.error("Exception while handling an update:", exc_info=context.error)
+    # A failed Telegram send was already announced by the sending helper
+    # (or the chat is unreachable): a second message would only repeat it.
+    if isinstance(context.error, TelegramError):
+        return
     # Tell the user, or a failed request looks like a slow one. Strangers get
     # nothing: the logging handler also runs for their updates.
     message = getattr(update, "effective_message", None)
