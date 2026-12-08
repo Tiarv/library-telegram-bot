@@ -36,8 +36,9 @@ SEPARATOR = "\x04"
 # (make_inpx builds its catalogs around the same list). The EXT field of
 # a record can carry one of these for a file that has none on disk, so a
 # LooseContainer lists such a file under each of them.
-BOOK_EXTS = ("epub", "pdf", "mobi", "lit", "html", "htm", "doc", "docx",
-             "rtf", "txt", "pdb", "prc", "lrf", "mht")
+BOOK_EXTS = ("epub", "pdf", "mobi", "azw", "azw3", "lit", "html", "htm",
+             "doc", "docx", "rtf", "fb2", "txt", "pdb", "prc", "lrf",
+             "mht", "chm", "djvu", "odt", "rb", "imp", "tpz", "xhtml")
 
 # Inner files that are INPX archive metadata, never book records.
 INPX_METADATA_BASENAMES = {"structure.info", "collection.info", "version.info"}
