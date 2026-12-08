@@ -5,6 +5,7 @@ import subprocess
 import tempfile
 import unittest
 import zipfile
+from unittest import mock
 
 import inpx_common as ic
 import make_inpx
@@ -100,6 +101,7 @@ class RarWrappers(unittest.TestCase):
         inner = os.path.join(tmp.name, "inner")
         write(inner, "Book (html)/cover.jpg", b"jpg")
         write(inner, "Book (html)/Book .htm", b"content")  # space before ext
+        write(inner, "Book (html)/René.txt", b"accents")
         subprocess.run(["rar", "a", "-idq", self.rar, "Book (html)"],
                        check=True, capture_output=True, cwd=inner)
 
@@ -136,6 +138,15 @@ class RarWrappers(unittest.TestCase):
         out = os.path.join(os.path.dirname(self.src), "out", "b.inpx")
         res = make_inpx.build(self.src, out)
         self.assertEqual(res["skipped"]["nothing readable inside rar"], 1)
+
+    def test_nonascii_names_survive_a_nonutf8_locale(self):
+        # unrar mangles non-ASCII member names to "?" in the C locale,
+        # and systemd services run in one
+        member = "2009/2009-10-02/Wrap - Book (html).rar/Book (html)/René.txt"
+        with mock.patch.dict(os.environ, {}, clear=True):
+            with ic.LooseContainer(self.src) as cf:
+                self.assertIn(member, cf.namelist())
+                self.assertEqual(cf.read(member), b"accents")
 
 
 class Build(unittest.TestCase):

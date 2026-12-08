@@ -52,6 +52,11 @@ INPX_ENCODINGS = ("utf-8", "cp1251")
 # zip bombs; anything larger cannot be sent by a bot anyway).
 MAX_EXTRACT_BYTES = 200 * 1024 * 1024
 
+# unrar transliterates non-ASCII member names to "?" in a non-UTF-8
+# locale, and systemd services run in the C locale: force a UTF-8 one so
+# listings and extractions name members the same way everywhere.
+_UNRAR_ENV = {"LC_ALL": "C.UTF-8", "PATH": os.environ.get("PATH", "")}
+
 _STREAM_COPY_CHUNK = 1024 * 1024
 
 # Field positions (0-based) assumed when an INPX has no structure.info.
@@ -478,6 +483,7 @@ class _RarPipe:
             ["unrar", "p", "-inul", wrapper, inner],
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
+            env=_UNRAR_ENV,
         )
         self._f = self._p.stdout
 
@@ -586,7 +592,8 @@ class LooseContainer:
                 # -idq would suppress the names too; the banner goes to
                 # stderr, the names to stdout.
                 out = subprocess.run(
-                    ["unrar", "lb", wrapper], capture_output=True
+                    ["unrar", "lb", wrapper], capture_output=True,
+                    env=_UNRAR_ENV
                 )
             except OSError as e:  # no unrar, or not executable
                 logger.warning("Cannot list %s (%s)", wrapper, e)
