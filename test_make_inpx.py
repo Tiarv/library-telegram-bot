@@ -103,7 +103,10 @@ class RarWrappers(unittest.TestCase):
         write(inner, "Book (html)/Book .htm", b"content")  # space before ext
         write(inner, "Book (html)/René.txt", b"accents")
         subprocess.run(["rar", "a", "-idq", self.rar, "Book (html)"],
-                       check=True, capture_output=True, cwd=inner)
+                       check=True, capture_output=True, cwd=inner,
+                       # a UTF-8 locale, or the é in a name is stored
+                       # mangled when the test runner has a C locale
+                       env={**os.environ, "LC_ALL": "C.UTF-8"})
 
     def wrapper_members(self):
         return ic.LooseContainer(self.src).wrapper_members()
