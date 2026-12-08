@@ -24,6 +24,7 @@ import struct
 import subprocess
 import tempfile
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 
 logger = logging.getLogger(__name__)
 
@@ -534,6 +535,7 @@ class LooseContainer:
     def __init__(self, root: str):
         self.root = root
         self._names: list[str] | None = None
+        self._wrappers: dict[str, list[str]] | None = None
         self._rar: dict[str, set[str]] = {}
         self._magic: dict[str, str] = {}
 
@@ -589,7 +591,9 @@ class LooseContainer:
                 logger.warning("Cannot list %s (%s)", wrapper, e)
                 cached = set()
             else:
-                if out.returncode != 0 and not out.stdout:
+                if out.returncode != 0:
+                    # a rar that cannot even be listed cannot be read at
+                    # /get either; make_inpx excludes it the same way
                     logger.warning("Cannot list %s (unrar rc=%d)",
                                    wrapper, out.returncode)
                     cached = set()
@@ -624,10 +628,43 @@ class LooseContainer:
                 return "file", direct
         return None, None
 
+    def wrapper_members(self) -> dict[str, list[str]]:
+        """
+        {wrapper rel path: names inside it} for every rar/zip wrapper of
+        the directory (by extension, or by magic for a file without one).
+        Thousands of wrappers list in a thread pool: unrar is quick, but
+        its process startup dominates. Unreadable wrappers map to [].
+        """
+        if self._wrappers is None:
+            entries: list[tuple[str, str, str]] = []
+            for dp, dns, fns in os.walk(self.root):
+                dns.sort()
+                for fn in sorted(fns):
+                    path = os.path.join(dp, fn)
+                    kind = self._wrapper_kind(path)
+                    if kind:
+                        entries.append((
+                            os.path.relpath(path, self.root).replace(os.sep, "/"),
+                            path, kind))
+
+            def list_one(entry):
+                rel, path, kind = entry
+                if kind == "rar":
+                    return rel, sorted(self._rar_names(path))
+                return rel, self._zip_names(path)
+
+            wrappers: dict[str, list[str]] = {}
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                for rel, names in pool.map(list_one, entries):
+                    wrappers[rel] = names
+            self._wrappers = wrappers
+        return self._wrappers
+
     def namelist(self) -> list[str]:
         """Every file of the directory and, inside each rar/zip wrapper,
         every member of it (named "<wrapper>/<inner path>")."""
         if self._names is None:
+            wrappers = self.wrapper_members()
             names: list[str] = []
             for dp, dns, fns in os.walk(self.root):
                 dns.sort()
@@ -635,11 +672,9 @@ class LooseContainer:
                     path = os.path.join(dp, fn)
                     rel = os.path.relpath(path, self.root).replace(os.sep, "/")
                     names.append(rel)
-                    kind = self._wrapper_kind(path)
-                    if kind == "rar":
-                        names += [f"{rel}/{n}" for n in self._rar_names(path)]
-                    elif kind == "zip":
-                        names += [f"{rel}/{n}" for n in self._zip_names(path)]
+                    inners = wrappers.get(rel)
+                    if inners is not None:
+                        names += [f"{rel}/{n}" for n in inners]
                     # A record can name the format of a file without any
                     # extension in its EXT field; list the file under each
                     # possible one, the way _resolve() finds it on /get.

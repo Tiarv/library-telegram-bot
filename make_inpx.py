@@ -26,14 +26,13 @@ from __future__ import annotations
 import argparse
 import os
 import re
-import subprocess
 import sys
 import zipfile
 from collections import Counter
 
 from inpx_common import decode_inpx_bytes
 
-from inpx_common import BOOK_EXTS, decode_inpx_bytes
+from inpx_common import BOOK_EXTS, LooseContainer
 
 SEP = "\x04"
 LANG = "en"
@@ -95,12 +94,12 @@ def parse_name(stem: str) -> tuple[str, str, str, str]:
         author, rest = "", stem.replace("_", " ")
     author = clean_ws(author.strip())
 
-    segments = [s.strip() for s in rest.split(" - ") if s.strip()]
-    brackets = [b.strip() for seg in segments for b in BRACKET_RE.findall(seg)]
     series = serno = ""
+    # brackets first: their content can contain " - " itself
+    brackets = [m.group(1).strip() for m in BRACKET_RE.finditer(rest)]
     for b in brackets:
         m = re.fullmatch(r"(.*\S)\s+(\d{1,4})", b)
-        if m:  # "[Jack Foley 02]"
+        if m:  # "[Jack Foley 02]", "[Dynasties - The Elliotts 06]"
             series, serno = clean_ws(m.group(1)), m.group(2)
             break
     if not series:
@@ -108,10 +107,11 @@ def parse_name(stem: str) -> tuple[str, str, str, str]:
             if not _is_tag(b):
                 series = clean_ws(b)
                 break
+    rest = BRACKET_RE.sub(" ", rest)
 
     kept = []
-    for seg in segments:
-        seg = clean_ws(BRACKET_RE.sub(" ", seg))
+    for seg in rest.split(" - "):
+        seg = clean_ws(seg)
         if seg:
             kept.append(seg)
     if not series and not serno and len(kept) > 1:
@@ -120,7 +120,9 @@ def parse_name(stem: str) -> tuple[str, str, str, str]:
             series, serno = clean_ws(m.group(1) or ""), m.group(2)
             kept = kept[1:]
 
-    title = strip_parens(" - ".join(kept))
+    title = " - ".join(kept)
+    title = re.sub(r",\s*(?:19|20)\d{2}\s*$", "", title)  # "(Pg),1928 [Txt]"
+    title = strip_parens(title)
     title = re.sub(r"\s*-\s*[vV]\d+(\.\d+)?$", "", title)  # "... - V3.0"
     title = re.sub(r"\s+[vV]\d+(\.\d+)?$", "", title)      # "Exile v2"
     return author, title or clean_ws(stem), series, serno
@@ -138,8 +140,10 @@ def _ext(path: str) -> str:
 
 def iter_source_files(source: str):
     """Yield (path, posix relpath, release date) for every file under a
-    date-named folder: 2003-05-19, 2005-07-29&30&31, 2010-10-UNKNOWN, and
-    any author subfolders inside them."""
+    date-named folder: 2003-05-19, 2005-07-29&30&31, 2010-10-UNKNOWN,
+    the bare year of an "uns" tree (2011/uns/07/...), and any author
+    subfolders inside them. Only directory names carry the date: a file
+    named after a year in an undated folder stays out."""
     for dp, dns, fns in os.walk(source):
         dns.sort()
         if not fns:
@@ -147,10 +151,11 @@ def iter_source_files(source: str):
         rel = os.path.relpath(dp, source).replace(os.sep, "/")
         date = ""
         for part in rel.split("/"):
-            m = DATE_RE.search(part) or re.search(r"\d{4}-\d{2}", part)
-            if m:
+            m = (DATE_RE.search(part) or re.search(r"\d{4}-\d{2}", part)
+                 or re.search(r"(?:19|20)\d{2}", part))
+            # the most specific wins: 2003-05-19 over 2010-10 over 2011
+            if m and len(m.group(0)) > len(date):
                 date = m.group(0)
-                break
         if not date:
             continue
         for fn in sorted(fns):
@@ -169,27 +174,6 @@ def _pick_member(names: list[str]) -> str | None:
     return min(books, key=rank) if books else None
 
 
-def _rar_names(rar_path: str) -> list[str]:
-    try:
-        # no -idq: it would suppress the names, not just the banner
-        out = subprocess.run(["unrar", "lb", rar_path], capture_output=True)
-    except FileNotFoundError:
-        raise Skip("unrar not installed")
-    if out.returncode != 0:
-        # a rar that cannot even be listed cannot be read at /get either
-        # (unrar prints what it can before failing, so names are not enough)
-        raise Skip("rar unreadable")
-    return decode_inpx_bytes(out.stdout).splitlines()
-
-
-def _zip_names(zip_path: str) -> list[str]:
-    try:
-        with zipfile.ZipFile(zip_path) as zf:
-            return [i.filename for i in zf.infolist() if not i.is_dir()]
-    except zipfile.BadZipFile:
-        raise Skip("broken zip")
-
-
 def _magic_kind(path: str) -> str:
     """rar or zip for a file without extension, "" for anything else:
     a bookz "(fmt)" name can claim any format while the file is an archive."""
@@ -205,31 +189,26 @@ def _magic_kind(path: str) -> str:
     return ""
 
 
-def describe(path: str, rel: str) -> tuple[str, int, str]:
+def describe(path: str, rel: str,
+             wrappers: dict[str, list[str]]) -> tuple[str, int, str]:
     """(member name, size, extension) of the book this file is or holds.
     The member name is the file's path from the source root, with its
     extension (the bot strips only surrounding whitespace, so names with
-    inner spaces survive); a wrapper's member is "<wrapper>/<inner>"."""
+    inner spaces survive); a wrapper's member is "<wrapper>/<inner>".
+    `wrappers` is LooseContainer(source).wrapper_members()."""
     base, dot_ext = os.path.splitext(os.path.basename(path))
     ext = dot_ext.lstrip(".").lower()
     if ext in BOOK_EXTS:
         return rel, os.path.getsize(path), ext
-    if ext in ("rar", "zip"):
-        names = _rar_names(path) if ext == "rar" else _zip_names(path)
+    if ext in ("rar", "zip") or (not ext and rel in wrappers):
+        names = wrappers.get(rel) or []
         best = _pick_member(names)
         if best is None:
-            raise Skip("nothing readable inside " + ext)
+            raise Skip("nothing readable inside " + (ext or "archive"))
         # The wrapper's size stands in for the member's: the loose
         # container reports the same in getinfo().
         return f"{rel}/{best}", os.path.getsize(path), _ext(best).lower()
     if not ext:
-        kind = _magic_kind(path)  # the "(fmt)" hint can lie about archives
-        if kind in ("rar", "zip"):
-            names = _rar_names(path) if kind == "rar" else _zip_names(path)
-            best = _pick_member(names)
-            if best is None:
-                raise Skip("nothing readable inside " + kind)
-            return f"{rel}/{best}", os.path.getsize(path), _ext(best).lower()
         m = GUESS_EXT_RE.search(base)
         if not m:
             raise Skip("no extension")
@@ -259,9 +238,10 @@ def build(source: str, out_inpx: str) -> dict:
 
     records: list[str] = []
     skipped: Counter = Counter()
+    wrappers = LooseContainer(source).wrapper_members()
     for path, rel, date in iter_source_files(source):
         try:
-            member, size, ext = describe(path, rel)
+            member, size, ext = describe(path, rel, wrappers)
         except Skip as e:
             skipped[str(e)] += 1
             continue

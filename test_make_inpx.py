@@ -63,6 +63,8 @@ class ParseName(unittest.TestCase):
          ("Marie Force", "Love at First Flight", "", "")),
         ("November, Sharyn (Ed.) - [Anthology] Firebirds [v1.0]",
          ("November, Sharyn (Ed.)", "Firebirds", "", "")),
+        ("Agatha Christie - [Poirot 05] - The Mystery Of The Blue Train (Uc) (Pg),1928 [Txt]",
+         ("Agatha Christie", "The Mystery Of The Blue Train", "Poirot", "05")),
     ]
 
     def test_samples(self):
@@ -100,10 +102,13 @@ class RarWrappers(unittest.TestCase):
         write(inner, "Book (html)/Book .htm", b"content")  # space before ext
         subprocess.run(["rar", "a", "-idq", self.rar, "Book (html)"],
                        check=True, capture_output=True, cwd=inner)
-        self.names = make_inpx._rar_names(self.rar)
+
+    def wrapper_members(self):
+        return ic.LooseContainer(self.src).wrapper_members()
 
     def test_pick_prefers_book_over_cover(self):
-        self.assertEqual(make_inpx._pick_member(self.names),
+        names = self.wrapper_members()["2009/2009-10-02/Wrap - Book (html).rar"]
+        self.assertEqual(make_inpx._pick_member(names),
                          "Book (html)/Book .htm")
 
     def test_loose_container_reads_it(self):
@@ -120,6 +125,17 @@ class RarWrappers(unittest.TestCase):
         with ic.LooseContainer(self.src) as cf:
             self.assertIn(member, cf.namelist())
             self.assertEqual(cf.read(member), b"content")
+
+    def test_broken_rar_lists_nothing_and_build_skips_it(self):
+        broken = os.path.join(os.path.dirname(self.rar), "Broken (html).rar")
+        shutil.copy(self.rar, broken)
+        with open(broken, "r+b") as f:
+            f.truncate(60)  # headers gone
+        members = self.wrapper_members()
+        self.assertEqual(members["2009/2009-10-02/Broken (html).rar"], [])
+        out = os.path.join(os.path.dirname(self.src), "out", "b.inpx")
+        res = make_inpx.build(self.src, out)
+        self.assertEqual(res["skipped"]["nothing readable inside rar"], 1)
 
 
 class Build(unittest.TestCase):
@@ -154,9 +170,14 @@ class Build(unittest.TestCase):
         sneaky = os.path.join(self.src, "2011", "2011-01-17", "Sneaky (pdf)")
         with zipfile.ZipFile(sneaky, "w") as z:
             z.writestr("dir/book.html", b"sneaky")
+        # the "uns" tree: only a year, no date
+        write(self.src, "2011/uns/07/Charlene Sands - [Dynasties - The Elliotts 06]"
+                        " - Heiress Beware [lit].lit", b"heiress")
+        # a year in a file's name is not a date: no date folder, no record
+        write(self.src, "Year 2010 in Books.txt", b"undated")
 
         res = make_inpx.build(self.src, self.out)
-        self.assertEqual(res["records"], 9)
+        self.assertEqual(res["records"], 10)
         self.assertEqual(res["folder"], "src")
         # the jpg inside the date folder is skipped; the root file is
         # not even seen (no date folder), so it is not counted either
@@ -181,7 +202,11 @@ class Build(unittest.TestCase):
                 self.assertIsNotNone(member, rec["inner_book_name"])
                 books[rec["title"]] = (rec, cf.read(member))
 
-        self.assertEqual(len(books), 8 + 1)
+        self.assertEqual(len(books), 8 + 2)
+        heiress = books["Heiress Beware"]
+        self.assertEqual(heiress[0]["fields"][10], "2011")  # DATE from the year
+        self.assertEqual((heiress[0]["fields"][3], heiress[0]["fields"][4]),
+                         ("Dynasties - The Elliotts", "06"))
         sneaky = books["Sneaky"]
         self.assertEqual((sneaky[0]["ext"], sneaky[1]), ("html", b"sneaky"))
         self.assertTrue(sneaky[0]["inner_book_name"].endswith(
