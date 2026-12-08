@@ -38,8 +38,9 @@ logger = logging.getLogger(__name__)
 # Bump when the schema or what gets indexed changes (2: no default FOLDER,
 # 3: only records whose book file is on disk, 4: books taken off the site,
 # 5: one record per file across catalogs, 6: a replacement counts only with
-# its book file on disk).
-INDEX_VERSION = 6
+# its book file on disk, 7: loose containers list extension-less files
+# under each possible EXT, so those records index too).
+INDEX_VERSION = 7
 # The trigram tokenizer cannot look up shorter strings.
 MIN_INDEXED_LEN = 3
 _TMP_PREFIX, _TMP_SUFFIX = ".search-", ".db.tmp"
