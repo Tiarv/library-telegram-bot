@@ -258,5 +258,59 @@ class MisSizedZip64Record(unittest.TestCase):
             ic.open_container(truncated)
 
 
+class LooseContainer(unittest.TestCase):
+    """A directory of loose book files behind the ZipFile interface."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = os.path.join(tmp.name, "lib")
+        os.makedirs(os.path.join(self.root, "2003", "2003-05-19"))
+        self.book = os.path.join(self.root, "2003", "2003-05-19", "Book.lit")
+        with open(self.book, "wb") as f:
+            f.write(b"book")
+        inner = os.path.join(self.root, "2003", "2003-05-19", "Wrap (html).zip")
+        with zipfile.ZipFile(inner, "w") as z:
+            z.writestr("dir/content.html", b"content")
+            z.writestr("dir/cover.jpg", b"cover")
+        self.member = "2003/2003-05-19/Wrap (html).zip/dir/content.html"
+        # a book without any extension: the catalog's EXT field carries it
+        self.bare = os.path.join(self.root, "2003", "2003-05-19", "Bare (html)")
+        with open(self.bare, "wb") as f:
+            f.write(b"bare")
+
+    def test_directory_is_a_container(self):
+        inpx = os.path.join(os.path.dirname(self.root), "catalog.inpx")
+        open(inpx, "w").close()
+        self.assertEqual(ic.resolve_container_path(inpx, "lib"), self.root)
+        with ic.open_container(self.root) as cf:
+            self.assertIsInstance(cf, ic.LooseContainer)
+
+    def test_namelist_lists_files_and_wrapper_members(self):
+        with ic.open_container(self.root) as cf:
+            names = cf.namelist()
+        self.assertIn("2003/2003-05-19/Book.lit", names)
+        self.assertIn(self.member, names)
+
+    def test_read_plain_wrapped_and_extensionless(self):
+        with ic.open_container(self.root) as cf:
+            self.assertEqual(cf.read("2003/2003-05-19/Book.lit"), b"book")
+            self.assertEqual(cf.read(self.member), b"content")
+            self.assertEqual(cf.getinfo(self.member).file_size, len(b"content"))
+            self.assertGreater(
+                cf.getinfo("2003/2003-05-19/Book.lit").file_size, 0)
+            # the extension-less file, addressed the way the bot does it
+            self.assertEqual(
+                cf.read("2003/2003-05-19/Bare (html).html"), b"bare")
+
+    def test_missing_and_unsafe_names_are_refused(self):
+        with ic.open_container(self.root) as cf:
+            for name in ("no such file", "../Book.lit", "/etc/hostname",
+                         "2003/../../Book.lit"):
+                with self.subTest(name=name):
+                    with self.assertRaises(KeyError):
+                        cf.getinfo(name)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -9,7 +9,8 @@ catalog exporter and the search index always agree on:
   * how INPX bytes are decoded (utf-8 first, cp1251 fallback)
   * how records are split and parsed
   * which records count as deleted
-  * how a record's container file is resolved on disk (safely)
+  * how a record's container is resolved on disk (safely): a zip archive,
+    or a folder of loose files read through the same interface
 """
 from __future__ import annotations
 
@@ -20,6 +21,7 @@ import json
 import logging
 import os
 import struct
+import subprocess
 import tempfile
 import zipfile
 
@@ -208,16 +210,17 @@ def parse_inpx_record(
 
 def resolve_container_path(inpx_path: str, relpath: str) -> str | None:
     """
-    Resolve the container zip for a record, without leaving the library.
+    Resolve the container of a record — a zip archive or a directory of
+    loose files — without leaving the library.
 
     Tries <inpx_dir>/<relpath> and <parent_of_inpx_dir>/<relpath> (the
     parent only if it is not the filesystem root, which would open the
     whole disk), but refuses '..' components and symlink escapes: INPX
     files are third-party data and must not be able to point the bot at
-    arbitrary zips elsewhere on the filesystem.
+    arbitrary containers elsewhere on the filesystem.
 
-    Returns the real (symlink-resolved) path if the file exists and is
-    contained, otherwise None.
+    Returns the real (symlink-resolved) path if the container exists and
+    is contained, otherwise None.
     """
     inpx_abs = os.path.abspath(inpx_path)
     inpx_dir = os.path.dirname(inpx_abs)
@@ -250,7 +253,7 @@ def resolve_container_path(inpx_path: str, relpath: str) -> str | None:
                 "Container path %r escapes library root %s; rejected", relpath, root
             )
             continue
-        if os.path.isfile(real):
+        if os.path.isfile(real) or os.path.isdir(real):
             return real
     return None
 
@@ -458,13 +461,223 @@ def _zip64_record_size_fix(path: str) -> int | None:
     return start + record + 4
 
 
-def open_container(path: str) -> zipfile.ZipFile:
+class _RarPipe:
+    """unrar's stdout as a readable, closeable file-like stream."""
+
+    def __init__(self, wrapper: str, inner: str):
+        self._p = subprocess.Popen(
+            ["unrar", "p", "-inul", wrapper, inner],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+        self._f = self._p.stdout
+
+    def read(self, n: int = -1) -> bytes:
+        return self._f.read(n)
+
+    def close(self) -> None:
+        try:
+            self._f.close()
+        finally:
+            self._p.wait()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+
+class _ZipMember:
+    """A member of a nested zip, closing the zip with itself."""
+
+    def __init__(self, zf: zipfile.ZipFile, member):
+        self._zf, self._m = zf, member
+
+    def read(self, n: int = -1) -> bytes:
+        return self._m.read(n)
+
+    def close(self) -> None:
+        try:
+            self._m.close()
+        finally:
+            self._zf.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+
+class LooseContainer:
     """
-    Open a book container zip for reading. Archives with a mis-sized zip64
+    A directory of book files behind the ZipFile interface the bot reads
+    containers with (namelist, getinfo, open, read, close, context
+    manager), so INPX records can point straight at a folder of loose
+    files instead of a packed zip.
+
+    A member name is a file's path relative to the directory;
+    "<wrapper>/<inner path>" addresses a file inside a rar or zip wrapper
+    of the directory, read from the wrapper on demand (unrar for rar,
+    zipfile for zip). Names with '..' or absolute paths are refused, like
+    resolve_container_path refuses them for the container itself.
+    """
+
+    def __init__(self, root: str):
+        self.root = root
+        self._names: list[str] | None = None
+        self._rar: dict[str, set[str]] = {}
+
+    def _direct(self, name: str) -> str | None:
+        if not name or name.startswith("/") or ".." in name.split("/"):
+            return None
+        path = os.path.join(self.root, *name.split("/"))
+        return path if os.path.isfile(path) else None
+
+    def _wrapper_of(self, name: str) -> tuple[str, str] | None:
+        """(wrapper path, inner path) when name addresses a file inside a
+        rar/zip wrapper file of the directory, else None."""
+        if not name or name.startswith("/") or ".." in name.split("/"):
+            return None
+        parts = name.split("/")
+        for i in range(len(parts) - 1, 0, -1):
+            cand = os.path.join(self.root, *parts[:i])
+            if os.path.isfile(cand) and os.path.splitext(cand)[1].lower() in (".rar", ".zip"):
+                return cand, "/".join(parts[i:])
+        return None
+
+    def _rar_names(self, wrapper: str) -> set[str]:
+        cached = self._rar.get(wrapper)
+        if cached is None:
+            try:
+                # -idq would suppress the names too; the banner goes to
+                # stderr, the names to stdout.
+                out = subprocess.run(
+                    ["unrar", "lb", wrapper], capture_output=True
+                )
+            except OSError as e:  # no unrar, or not executable
+                logger.warning("Cannot list %s (%s)", wrapper, e)
+                cached = set()
+            else:
+                if out.returncode != 0 and not out.stdout:
+                    logger.warning("Cannot list %s (unrar rc=%d)",
+                                   wrapper, out.returncode)
+                    cached = set()
+                else:
+                    cached = set(decode_inpx_bytes(out.stdout).splitlines())
+            self._rar[wrapper] = cached
+        return cached
+
+    def _zip_names(self, wrapper: str) -> list[str]:
+        try:
+            with zipfile.ZipFile(wrapper) as zf:
+                return [i.filename for i in zf.infolist() if not i.is_dir()]
+        except (zipfile.BadZipFile, OSError) as e:
+            logger.warning("Cannot list %s (%s)", wrapper, e)
+            return []
+
+    def _resolve(self, name: str):
+        """("file", path) / ("wrap", (wrapper, inner)) / (None, None).
+        A name whose final extension has no file on disk is retried
+        without it: a loose-files catalog keeps the extension in its EXT
+        field, not in FILE (files without any extension)."""
+        direct = self._direct(name)
+        if direct:
+            return "file", direct
+        wrap = self._wrapper_of(name)
+        if wrap:
+            return "wrap", wrap
+        stem, ext = os.path.splitext(name)
+        if ext:
+            direct = self._direct(stem)
+            if direct:
+                return "file", direct
+        return None, None
+
+    def namelist(self) -> list[str]:
+        """Every file of the directory and, inside each rar/zip wrapper,
+        every member of it (named "<wrapper>/<inner path>")."""
+        if self._names is None:
+            names: list[str] = []
+            for dp, dns, fns in os.walk(self.root):
+                dns.sort()
+                for fn in sorted(fns):
+                    rel = os.path.relpath(os.path.join(dp, fn), self.root)
+                    rel = rel.replace(os.sep, "/")
+                    names.append(rel)
+                    ext = os.path.splitext(fn)[1].lower()
+                    if ext == ".rar":
+                        names += [f"{rel}/{n}" for n in self._rar_names(os.path.join(dp, fn))]
+                    elif ext == ".zip":
+                        names += [f"{rel}/{n}" for n in self._zip_names(os.path.join(dp, fn))]
+            self._names = names
+        return self._names
+
+    def getinfo(self, name: str) -> zipfile.ZipInfo:
+        kind, what = self._resolve(name)
+        if kind is None:
+            raise KeyError(name)
+        info = zipfile.ZipInfo(name)
+        if kind == "file":
+            info.file_size = os.path.getsize(what)
+        else:
+            wrapper, inner = what
+            if os.path.splitext(wrapper)[1].lower() == ".zip":
+                with zipfile.ZipFile(wrapper) as zf:
+                    info.file_size = zf.getinfo(inner).file_size
+            else:
+                if inner not in self._rar_names(wrapper):
+                    raise KeyError(name)
+                # The member's own size is unknown without unpacking the
+                # wrapper; the wrapper's size stands in for the cap check.
+                info.file_size = os.path.getsize(wrapper)
+        return info
+
+    def open(self, name: str, mode: str = "r"):
+        if mode != "r":
+            raise io.UnsupportedOperation("LooseContainer is read-only")
+        kind, what = self._resolve(name)
+        if kind == "file":
+            return open(what, "rb")
+        if kind == "wrap":
+            wrapper, inner = what
+            if os.path.splitext(wrapper)[1].lower() == ".zip":
+                zf = zipfile.ZipFile(wrapper)
+                try:
+                    return _ZipMember(zf, zf.open(inner))
+                except BaseException:
+                    zf.close()
+                    raise
+            if inner not in self._rar_names(wrapper):
+                raise KeyError(name)
+            return _RarPipe(wrapper, inner)
+        raise KeyError(name)
+
+    def read(self, name: str) -> bytes:
+        with self.open(name) as f:
+            return f.read()
+
+    def close(self) -> None:
+        pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+
+def open_container(path: str):
+    """
+    Open a book container for reading: a directory of loose files (see
+    LooseContainer), or a zip archive. Archives with a mis-sized zip64
     record (see _zip64_record_size_fix), which zipfile rejects although
     every other reader takes them, are read with that one field corrected
     in memory; the file is never changed.
     """
+    if os.path.isdir(path):
+        return LooseContainer(path)
     try:
         return zipfile.ZipFile(path, "r")
     except zipfile.BadZipFile as e:

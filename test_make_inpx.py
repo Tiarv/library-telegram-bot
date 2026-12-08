@@ -1,0 +1,199 @@
+"""Run with: python3 -m unittest"""
+import os
+import shutil
+import subprocess
+import tempfile
+import unittest
+import zipfile
+
+import inpx_common as ic
+import make_inpx
+
+
+def write(root, rel, data=b"book"):
+    path = os.path.join(root, rel)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "wb") as f:
+        f.write(data)
+    return path
+
+
+class ParseName(unittest.TestCase):
+    """Real file names from the IRC bookz lost&found tree."""
+
+    CASES = [
+        ("John Grisham - The King of Torts",
+         ("John Grisham", "The King of Torts", "", "")),
+        ("Mundy, Talbot - The Lady and The Lord (pdf)",
+         ("Mundy, Talbot", "The Lady and The Lord", "", "")),
+        ("Elmore Leonard - [Jack Foley 02] - Road Dogs (2009) (mobi)",
+         ("Elmore Leonard", "Road Dogs", "Jack Foley", "02")),
+        ("R. A. Salvatore - [The Dark Elf Trilogy 02] - Exile v2",
+         ("R. A. Salvatore", "Exile", "The Dark Elf Trilogy", "02")),
+        ("R.A. Salvatore - The Dark Elf 2 - Exile",
+         ("R.A. Salvatore", "Exile", "The Dark Elf", "2")),
+        ("Boba Fett - 1 - The Fight To Survive",
+         ("Boba Fett", "The Fight To Survive", "", "1")),
+        ("Marks, Laurie - Elemental Logic 03 - Water Logic-3S(v2)(html)",
+         ("Marks, Laurie", "Water Logic-3S", "Elemental Logic", "03")),
+        ("Lacey Alexander - [EC] - [Brides of Caralon 1] - RitualsofPassion",
+         ("Lacey Alexander", "RitualsofPassion", "Brides of Caralon", "1")),
+        ("Jami Alden - [The Gemini Men] - Caught",
+         ("Jami Alden", "Caught", "The Gemini Men", "")),
+        ("Gregg Olsen - Victim Six [html]",
+         ("Gregg Olsen", "Victim Six", "", "")),
+        ("Davidson-Night_of_Wenceslas-UC",
+         ("", "Davidson-Night of Wenceslas-UC", "", "")),
+        ("Ken Scholes and Lisa Desrochers - Chapter 15.5, Intersections and Interlopers (mobi)",
+         ("Ken Scholes and Lisa Desrochers",
+          "Chapter 15.5, Intersections and Interlopers", "", "")),
+        ("Michael Cordy - The Miracle Strain (aka The Messiah Code) (1997) (mobi)",
+         ("Michael Cordy", "The Miracle Strain (aka The Messiah Code)", "", "")),
+        ("Eric Flint - [Assiti Shards] - 1635 The Eastern Front (2010) (BAEN) (com v4.0) (multi-html)",
+         ("Eric Flint", "1635 The Eastern Front", "Assiti Shards", "")),
+        ("Pulp - Ten Detective Aces.41.07. Hal Quincy - Fangs of Justice (pdf)",
+         ("Pulp", "Ten Detective Aces.41.07. Hal Quincy - Fangs of Justice",
+          "", "")),
+        ("Anderson, Poul - Three Hearts And Three Lions - V3.0",
+         ("Anderson, Poul", "Three Hearts And Three Lions", "", "")),
+        ("Mickey Spillane - [Mike Hammer 07-09] - The Mike Hammer Collection Volume 3 (v5.0) (epub)",
+         ("Mickey Spillane", "The Mike Hammer Collection Volume 3",
+          "Mike Hammer 07-09", "")),
+        ("Marie  Force - Love at First Flight (epub)",
+         ("Marie Force", "Love at First Flight", "", "")),
+        ("November, Sharyn (Ed.) - [Anthology] Firebirds [v1.0]",
+         ("November, Sharyn (Ed.)", "Firebirds", "", "")),
+    ]
+
+    def test_samples(self):
+        for stem, expected in self.CASES:
+            with self.subTest(stem=stem):
+                self.assertEqual(make_inpx.parse_name(stem), expected)
+
+
+class Helpers(unittest.TestCase):
+    def test_ext(self):
+        self.assertEqual(make_inpx._ext("dir/book.lit"), "lit")
+        self.assertEqual(make_inpx._ext("dir/.html"), "html")  # dotfile book
+        self.assertEqual(make_inpx._ext("PDevil"), "")
+
+    def test_pick_member(self):
+        names = ["book/cover.jpg", "book/content.html", "book/content.htm"]
+        self.assertEqual(make_inpx._pick_member(names), "book/content.html")
+        self.assertIsNone(make_inpx._pick_member(["book/images"]))
+
+
+@unittest.skipUnless(shutil.which("rar") and shutil.which("unrar"),
+                     "needs the rar and unrar binaries")
+class RarWrappers(unittest.TestCase):
+    """A wrapper's pick and the adapter's read, against a real rar."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.src = os.path.join(tmp.name, "src")
+        rar_dir = os.path.join(self.src, "2009", "2009-10-02")
+        os.makedirs(rar_dir)
+        self.rar = os.path.join(rar_dir, "Wrap - Book (html).rar")
+        inner = os.path.join(tmp.name, "inner")
+        write(inner, "Book (html)/cover.jpg", b"jpg")
+        write(inner, "Book (html)/Book .htm", b"content")  # space before ext
+        subprocess.run(["rar", "a", "-idq", self.rar, "Book (html)"],
+                       check=True, capture_output=True, cwd=inner)
+        self.names = make_inpx._rar_names(self.rar)
+
+    def test_pick_prefers_book_over_cover(self):
+        self.assertEqual(make_inpx._pick_member(self.names),
+                         "Book (html)/Book .htm")
+
+    def test_loose_container_reads_it(self):
+        member = "2009/2009-10-02/Wrap - Book (html).rar/Book (html)/Book .htm"
+        with ic.LooseContainer(self.src) as cf:
+            self.assertIn(member, cf.namelist())
+            self.assertEqual(cf.read(member), b"content")
+            self.assertGreater(cf.getinfo(member).file_size, 0)
+
+
+class Build(unittest.TestCase):
+    """End to end: a fake tree in, a catalog the bot can actually read."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = os.path.realpath(tmp.name)
+        self.src = os.path.join(self.tmp, "src")
+        # next to src's parent, like .../downloads/irc-bookz/x.inpx
+        self.out = os.path.join(self.tmp, "out", "test-catalog.inpx")
+
+    def test_end_to_end(self):
+        write(self.src, "2003/2003-05-19/John Grisham - The King of Torts.txt", b"torts")
+        write(self.src, "2004/2004-01-08/Chad Oliver - King of the Hill (v1.1).htm", b"hill")
+        write(self.src, "2009/2009-10-03/Marie  Force - Love at First Flight (epub).epub", b"flight")
+        write(self.src, "2008/2008-10-02/E E Knight - [Age of Fire 02] - Dragon Avenger (html).lit", b"dragon")
+        write(self.src, "2011/2011-01-17/Arthur Weigal - Burning Sands (html)", b"<html>")
+        write(self.src, "2011/2011-01-17/Cover.jpg", b"jpeg")
+        # space before the extension: FILE keeps the exact on-disk name
+        write(self.src, "2007/2007-10-03/Patterson, James and Roughan, Howard"
+                        " - You've Been Warned (V3.0) .lit", b"warned")
+        write(self.src, "FileList.txt", b"not a book, and not in a date folder")
+        write(self.src, "2010/2010-12-UNKNOWN/Terry Pratchett/"
+                        "Terry Pratchett - [Discworld 04] - Mort (v4.0) (mobi).mobi", b"mort")
+        wrap = write(self.src, "2005/2005-07-29&30&31/Wrap - Book Name (html).zip")
+        with zipfile.ZipFile(wrap, "w") as z:
+            z.writestr("book/cover.jpg", b"cover")
+            z.writestr("book/content.html", b"content")
+
+        res = make_inpx.build(self.src, self.out)
+        self.assertEqual(res["records"], 8)
+        self.assertEqual(res["folder"], "src")
+        # the jpg inside the date folder is skipped; the root file is
+        # not even seen (no date folder), so it is not counted either
+        self.assertEqual(dict(res["skipped"]), {"unsupported .jpg": 1})
+        # loose mode: no container zip is written
+        self.assertFalse(os.path.exists(
+            os.path.splitext(self.out)[0] + ".zip"))
+
+        # the declared layout: DEL 8, FOLDER 12, LANG 13
+        self.assertEqual(ic.catalog_layout(self.out), (8, 12, 13))
+
+        books = {}
+        for inner, line in ic.iter_inpx_lines(self.out):
+            rec = ic.parse_inpx_record(line, 12, inner)
+            self.assertIsNotNone(rec, line)
+            self.assertEqual(rec["container_relpath"], "src")
+            container = ic.resolve_container_path(self.out, rec["container_relpath"])
+            self.assertEqual(container, self.src)
+            with ic.open_container(container) as cf:
+                self.assertIsInstance(cf, ic.LooseContainer)
+                member = ic.locate_book_member(cf, rec["inner_book_name"])
+                self.assertIsNotNone(member, rec["inner_book_name"])
+                books[rec["title"]] = (rec, cf.read(member))
+
+        self.assertEqual(len(books), 8)
+
+        grisham, data = books["The King of Torts"]
+        self.assertEqual((grisham["author"], data), ("John Grisham", b"torts"))
+        self.assertEqual(grisham["fields"][10], "2003-05-19")  # DATE
+        self.assertEqual(grisham["fields"][13], "en")          # LANG
+        self.assertEqual(grisham["fields"][8], "0")            # DEL
+        self.assertEqual(grisham["fields"][12], "src")         # FOLDER
+
+        knight, _ = books["Dragon Avenger"]
+        self.assertEqual((knight["fields"][3], knight["fields"][4]),
+                         ("Age of Fire", "02"))  # SERIES, SERNO
+
+        weigal, data = books["Burning Sands"]
+        self.assertEqual((weigal["ext"], data), ("html", b"<html>"))
+
+        warned = books["You've Been Warned"]
+        self.assertTrue(warned[0]["inner_book_name"].endswith(
+            "You've Been Warned (V3.0) .lit"))  # exact name, space kept
+        self.assertEqual(warned[1], b"warned")
+
+        self.assertEqual(books["Book Name"][1], b"content")  # from the zip wrapper
+        self.assertEqual(books["Mort"][0]["fields"][10], "2010-12")  # UNKNOWN month
+        self.assertEqual(books["Love at First Flight"][0]["author"], "Marie Force")
+
+
+if __name__ == "__main__":
+    unittest.main()
