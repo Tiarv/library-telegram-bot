@@ -31,6 +31,13 @@ logger = logging.getLogger(__name__)
 # structure.info internally uses ';' and is parsed separately.
 SEPARATOR = "\x04"
 
+# Book file extensions, in the order a wrapper's contents are preferred
+# (make_inpx builds its catalogs around the same list). The EXT field of
+# a record can carry one of these for a file that has none on disk, so a
+# LooseContainer lists such a file under each of them.
+BOOK_EXTS = ("epub", "pdf", "mobi", "lit", "html", "htm", "doc", "docx",
+             "rtf", "txt", "pdb", "prc", "lrf", "mht")
+
 # Inner files that are INPX archive metadata, never book records.
 INPX_METADATA_BASENAMES = {"structure.info", "collection.info", "version.info"}
 
@@ -606,7 +613,12 @@ class LooseContainer:
                     rel = os.path.relpath(os.path.join(dp, fn), self.root)
                     rel = rel.replace(os.sep, "/")
                     names.append(rel)
-                    ext = os.path.splitext(fn)[1].lower()
+                    # A record can name the format of a file without any
+                    # extension in its EXT field; list the file under each
+                    # possible one, the way _resolve() finds it on /get.
+                    stem, ext = os.path.splitext(fn)
+                    if not ext and not fn.startswith("."):
+                        names += [f"{rel}.{e}" for e in BOOK_EXTS]
                     if ext == ".rar":
                         names += [f"{rel}/{n}" for n in self._rar_names(os.path.join(dp, fn))]
                     elif ext == ".zip":

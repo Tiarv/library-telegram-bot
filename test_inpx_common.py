@@ -291,6 +291,9 @@ class LooseContainer(unittest.TestCase):
             names = cf.namelist()
         self.assertIn("2003/2003-05-19/Book.lit", names)
         self.assertIn(self.member, names)
+        # the index checks namelist directly: an extension-less file must
+        # be listed under each possible EXT, the way /get resolves it
+        self.assertIn("2003/2003-05-19/Bare (html).html", names)
 
     def test_read_plain_wrapped_and_extensionless(self):
         with ic.open_container(self.root) as cf:

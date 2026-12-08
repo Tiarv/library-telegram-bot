@@ -33,15 +33,13 @@ from collections import Counter
 
 from inpx_common import decode_inpx_bytes
 
+from inpx_common import BOOK_EXTS, decode_inpx_bytes
+
 SEP = "\x04"
 LANG = "en"
 GENRE = "unknown"
 
-BOOK_EXTS = {"epub", "pdf", "mobi", "lit", "html", "htm", "doc", "docx",
-             "rtf", "txt", "pdb", "prc", "lrf", "mht"}
-# Which file inside a rar/zip wrapper is the book, best first.
-WRAP_PICK = ("epub", "pdf", "mobi", "lit", "doc", "docx", "rtf", "html",
-             "htm", "txt", "pdb", "prc", "lrf", "mht")
+# Which file inside a rar/zip wrapper is the book: BOOK_EXTS order.
 # Files that travel inside wrappers but are never the book itself.
 SIDECAR_EXTS = {"jpg", "jpeg", "gif", "png", "css", "opf", "ncx", "nfo"}
 
@@ -66,7 +64,7 @@ def clean_ws(s: str) -> str:
 def _is_tag(bracket: str) -> bool:
     """A bracket naming formats or a short publisher tag, not a series."""
     parts = [p.strip() for p in bracket.split(",")]
-    if parts and all(p.lower() in BOOK_EXTS | SIDECAR_EXTS for p in parts):
+    if parts and all(p.lower() in set(BOOK_EXTS) | SIDECAR_EXTS for p in parts):
         return True
     if bracket.lower() in {"anthology", "novelette", "novella", "collection"}:
         return True
@@ -164,7 +162,7 @@ def _pick_member(names: list[str]) -> str | None:
     alphabetically (listing a rar gives no sizes to rank by)."""
     def rank(n: str):
         ext = _ext(os.path.basename(n)).lower()
-        pri = WRAP_PICK.index(ext) if ext in WRAP_PICK else len(WRAP_PICK)
+        pri = BOOK_EXTS.index(ext) if ext in BOOK_EXTS else len(BOOK_EXTS)
         return (pri, n)
 
     books = [n for n in names if "." in os.path.basename(n)]
