@@ -190,6 +190,21 @@ def _zip_names(zip_path: str) -> list[str]:
         raise Skip("broken zip")
 
 
+def _magic_kind(path: str) -> str:
+    """rar or zip for a file without extension, "" for anything else:
+    a bookz "(fmt)" name can claim any format while the file is an archive."""
+    try:
+        with open(path, "rb") as f:
+            head = f.read(8)
+    except OSError:
+        return ""
+    if head.startswith(b"Rar!\x1a\x07"):
+        return "rar"
+    if head.startswith(b"PK\x03\x04"):
+        return "zip"
+    return ""
+
+
 def describe(path: str, rel: str) -> tuple[str, int, str]:
     """(member name, size, extension) of the book this file is or holds.
     The member name is the file's path from the source root, with its
@@ -208,6 +223,13 @@ def describe(path: str, rel: str) -> tuple[str, int, str]:
         # container reports the same in getinfo().
         return f"{rel}/{best}", os.path.getsize(path), _ext(best).lower()
     if not ext:
+        kind = _magic_kind(path)  # the "(fmt)" hint can lie about archives
+        if kind in ("rar", "zip"):
+            names = _rar_names(path) if kind == "rar" else _zip_names(path)
+            best = _pick_member(names)
+            if best is None:
+                raise Skip("nothing readable inside " + kind)
+            return f"{rel}/{best}", os.path.getsize(path), _ext(best).lower()
         m = GUESS_EXT_RE.search(base)
         if not m:
             raise Skip("no extension")

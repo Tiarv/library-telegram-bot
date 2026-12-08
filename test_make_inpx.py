@@ -113,6 +113,14 @@ class RarWrappers(unittest.TestCase):
             self.assertEqual(cf.read(member), b"content")
             self.assertGreater(cf.getinfo(member).file_size, 0)
 
+    def test_extensionless_rar_is_a_wrapper_too(self):
+        bare = os.path.join(os.path.dirname(self.rar), "Bare Book (html)")
+        shutil.copy(self.rar, bare)
+        member = "2009/2009-10-02/Bare Book (html)/Book (html)/Book .htm"
+        with ic.LooseContainer(self.src) as cf:
+            self.assertIn(member, cf.namelist())
+            self.assertEqual(cf.read(member), b"content")
+
 
 class Build(unittest.TestCase):
     """End to end: a fake tree in, a catalog the bot can actually read."""
@@ -142,9 +150,13 @@ class Build(unittest.TestCase):
         with zipfile.ZipFile(wrap, "w") as z:
             z.writestr("book/cover.jpg", b"cover")
             z.writestr("book/content.html", b"content")
+        # an archive lying about its format: no extension, "(pdf)" name
+        sneaky = os.path.join(self.src, "2011", "2011-01-17", "Sneaky (pdf)")
+        with zipfile.ZipFile(sneaky, "w") as z:
+            z.writestr("dir/book.html", b"sneaky")
 
         res = make_inpx.build(self.src, self.out)
-        self.assertEqual(res["records"], 8)
+        self.assertEqual(res["records"], 9)
         self.assertEqual(res["folder"], "src")
         # the jpg inside the date folder is skipped; the root file is
         # not even seen (no date folder), so it is not counted either
@@ -169,7 +181,11 @@ class Build(unittest.TestCase):
                 self.assertIsNotNone(member, rec["inner_book_name"])
                 books[rec["title"]] = (rec, cf.read(member))
 
-        self.assertEqual(len(books), 8)
+        self.assertEqual(len(books), 8 + 1)
+        sneaky = books["Sneaky"]
+        self.assertEqual((sneaky[0]["ext"], sneaky[1]), ("html", b"sneaky"))
+        self.assertTrue(sneaky[0]["inner_book_name"].endswith(
+            "Sneaky (pdf)/dir/book.html"))
 
         grisham, data = books["The King of Torts"]
         self.assertEqual((grisham["author"], data), ("John Grisham", b"torts"))

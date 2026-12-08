@@ -278,6 +278,17 @@ class LooseContainer(unittest.TestCase):
         self.bare = os.path.join(self.root, "2003", "2003-05-19", "Bare (html)")
         with open(self.bare, "wb") as f:
             f.write(b"bare")
+        # an archive that lies about its format: no extension, "(html)" name
+        sneaky_dir = os.path.join(self.root, "2011", "2011-01-17")
+        os.makedirs(sneaky_dir)
+        sneaky = os.path.join(sneaky_dir, "Sneaky (html)")
+        with zipfile.ZipFile(sneaky, "w") as z:
+            z.writestr("dir/book.html", b"sneaky book")
+        self.sneaky = "2011/2011-01-17/Sneaky (html)/dir/book.html"
+        # an epub is a zip too, but must never be treated as a wrapper
+        with zipfile.ZipFile(os.path.join(self.root, "2003", "2003-05-19",
+                                          "Book.epub"), "w") as z:
+            z.writestr("mimetype", b"application/epub+zip")
 
     def test_directory_is_a_container(self):
         inpx = os.path.join(os.path.dirname(self.root), "catalog.inpx")
@@ -294,6 +305,10 @@ class LooseContainer(unittest.TestCase):
         # the index checks namelist directly: an extension-less file must
         # be listed under each possible EXT, the way /get resolves it
         self.assertIn("2003/2003-05-19/Bare (html).html", names)
+        # the lying archive lists its members, like any wrapper
+        self.assertIn(self.sneaky, names)
+        # a file with an extension is never a wrapper, epub included
+        self.assertNotIn("2003/2003-05-19/Book.epub/mimetype", names)
 
     def test_read_plain_wrapped_and_extensionless(self):
         with ic.open_container(self.root) as cf:
@@ -305,6 +320,10 @@ class LooseContainer(unittest.TestCase):
             # the extension-less file, addressed the way the bot does it
             self.assertEqual(
                 cf.read("2003/2003-05-19/Bare (html).html"), b"bare")
+            # the lying archive serves its inner book
+            self.assertEqual(cf.read(self.sneaky), b"sneaky book")
+            self.assertEqual(cf.getinfo(self.sneaky).file_size,
+                             len(b"sneaky book"))
 
     def test_missing_and_unsafe_names_are_refused(self):
         with ic.open_container(self.root) as cf:

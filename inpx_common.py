@@ -535,12 +535,34 @@ class LooseContainer:
         self.root = root
         self._names: list[str] | None = None
         self._rar: dict[str, set[str]] = {}
+        self._magic: dict[str, str] = {}
 
     def _direct(self, name: str) -> str | None:
         if not name or name.startswith("/") or ".." in name.split("/"):
             return None
         path = os.path.join(self.root, *name.split("/"))
         return path if os.path.isfile(path) else None
+
+    def _wrapper_kind(self, path: str) -> str:
+        """"rar" or "zip" for a wrapper file: by extension, or — only for
+        a file without any — by its first bytes (a bookz name can claim
+        "(html)" for what is really an archive)."""
+        ext = os.path.splitext(path)[1].lower()
+        if ext in (".rar", ".zip"):
+            return ext[1:]
+        if ext or os.path.basename(path).startswith("."):
+            return ""
+        kind = self._magic.get(path)
+        if kind is None:
+            try:
+                with open(path, "rb") as f:
+                    head = f.read(8)
+            except OSError:
+                head = b""
+            kind = ("rar" if head.startswith(b"Rar!\x1a\x07")
+                    else "zip" if head.startswith(b"PK\x03\x04") else "")
+            self._magic[path] = kind
+        return kind
 
     def _wrapper_of(self, name: str) -> tuple[str, str] | None:
         """(wrapper path, inner path) when name addresses a file inside a
@@ -550,7 +572,7 @@ class LooseContainer:
         parts = name.split("/")
         for i in range(len(parts) - 1, 0, -1):
             cand = os.path.join(self.root, *parts[:i])
-            if os.path.isfile(cand) and os.path.splitext(cand)[1].lower() in (".rar", ".zip"):
+            if os.path.isfile(cand) and self._wrapper_kind(cand):
                 return cand, "/".join(parts[i:])
         return None
 
@@ -610,19 +632,19 @@ class LooseContainer:
             for dp, dns, fns in os.walk(self.root):
                 dns.sort()
                 for fn in sorted(fns):
-                    rel = os.path.relpath(os.path.join(dp, fn), self.root)
-                    rel = rel.replace(os.sep, "/")
+                    path = os.path.join(dp, fn)
+                    rel = os.path.relpath(path, self.root).replace(os.sep, "/")
                     names.append(rel)
+                    kind = self._wrapper_kind(path)
+                    if kind == "rar":
+                        names += [f"{rel}/{n}" for n in self._rar_names(path)]
+                    elif kind == "zip":
+                        names += [f"{rel}/{n}" for n in self._zip_names(path)]
                     # A record can name the format of a file without any
                     # extension in its EXT field; list the file under each
                     # possible one, the way _resolve() finds it on /get.
-                    stem, ext = os.path.splitext(fn)
-                    if not ext and not fn.startswith("."):
+                    elif not os.path.splitext(fn)[1] and not fn.startswith("."):
                         names += [f"{rel}.{e}" for e in BOOK_EXTS]
-                    if ext == ".rar":
-                        names += [f"{rel}/{n}" for n in self._rar_names(os.path.join(dp, fn))]
-                    elif ext == ".zip":
-                        names += [f"{rel}/{n}" for n in self._zip_names(os.path.join(dp, fn))]
             self._names = names
         return self._names
 
@@ -635,7 +657,7 @@ class LooseContainer:
             info.file_size = os.path.getsize(what)
         else:
             wrapper, inner = what
-            if os.path.splitext(wrapper)[1].lower() == ".zip":
+            if self._wrapper_kind(wrapper) == "zip":
                 with zipfile.ZipFile(wrapper) as zf:
                     info.file_size = zf.getinfo(inner).file_size
             else:
@@ -654,7 +676,7 @@ class LooseContainer:
             return open(what, "rb")
         if kind == "wrap":
             wrapper, inner = what
-            if os.path.splitext(wrapper)[1].lower() == ".zip":
+            if self._wrapper_kind(wrapper) == "zip":
                 zf = zipfile.ZipFile(wrapper)
                 try:
                     return _ZipMember(zf, zf.open(inner))
