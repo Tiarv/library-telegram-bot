@@ -38,7 +38,8 @@ SEPARATOR = "\x04"
 # LooseContainer lists such a file under each of them.
 BOOK_EXTS = ("epub", "pdf", "mobi", "azw", "azw3", "lit", "html", "htm",
              "doc", "docx", "rtf", "fb2", "txt", "pdb", "prc", "lrf",
-             "mht", "chm", "djvu", "odt", "rb", "imp", "tpz", "xhtml")
+             "mht", "chm", "djvu", "odt", "rb", "imp", "tpz", "xhtml",
+             "cbr")
 
 # Inner files that are INPX archive metadata, never book records.
 INPX_METADATA_BASENAMES = {"structure.info", "collection.info", "version.info"}
