@@ -19,9 +19,10 @@ check_confirm_threshold = 20
 search_results_message_delay_seconds = 2.0
 
 # Optional: a self-hosted Bot API server (telegram-bot-api) raises the
-# upload limit from 50 MB to 200 MB: the bot reads a whole book into memory
-# to send it, so its memory cap, not the server, is the real limit (see
-# LOCAL_API_DOC_LIMIT_BYTES in bot.py). Both URLs must be set together.
+# upload limit from 50 MB to 700 MB. The bot reads a whole book into
+# memory to send it, so its systemd MemoryMax must stay well above the
+# limit (see LOCAL_API_DOC_LIMIT_BYTES in bot.py). Both URLs must be set
+# together.
 #base_url = http://localhost:8081/bot
 #base_file_url = http://localhost:8081/file/bot
 

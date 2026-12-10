@@ -139,12 +139,14 @@ CONVERTIBLE_INPUT_EXTS = frozenset(
 )
 
 # Telegram bots cannot upload documents larger than 50 MB. A self-hosted
-# Bot API server (base_url / base_file_url in bot.conf) raises that, but the
-# bot reads a whole book into memory to send it (see _send_temp_file), so
-# what its MemoryMax survives is the real limit. shortcut: raise this only
-# together with a streaming upload (a temp dir the local server can read).
+# Bot API server (base_url / base_file_url in bot.conf) raises that to
+# LOCAL_API_DOC_LIMIT_BYTES, sized so the whole library fits under it.
+# The bot reads a whole book into memory to send it (see _send_temp_file;
+# twice over: the bytes and PTB's copy), so the service's MemoryMax must
+# clear this with room for more than one send. shortcut: a streaming
+# upload (a temp dir the local server can read) would drop that coupling.
 TELEGRAM_DOC_LIMIT_BYTES = 50 * 1024 * 1024
-LOCAL_API_DOC_LIMIT_BYTES = 200 * 1024 * 1024
+LOCAL_API_DOC_LIMIT_BYTES = 700 * 1024 * 1024
 
 
 def format_mb(bytes_size: int) -> str:

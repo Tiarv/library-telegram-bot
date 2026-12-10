@@ -33,9 +33,12 @@ LockPersonality=yes
 RestrictNamespaces=yes
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
 
-# Bound memory: extraction/conversion is also size-capped in code
-MemoryHigh=768M
-MemoryMax=1200M
+# Bound memory: extraction/conversion is also size-capped in code. A send
+# reads the whole book into RAM (twice: the bytes and PTB's copy), so
+# MemoryMax must clear LOCAL_API_DOC_LIMIT_BYTES (700 MB) with room for
+# more than one send at a time.
+MemoryHigh=2560M
+MemoryMax=3G
 # If a conversion hits the limit, only the killed process dies (the default,
 # OOMPolicy=stop, would take the whole bot down with it).
 OOMPolicy=continue

@@ -146,7 +146,9 @@ The units assume the user `library` and the paths above; for another user, repla
 `library` in `User=`, `Group=` and the `/home/library/` paths of the copies in
 `/etc/systemd/system/`. The bot's user must be able to read the library's archives
 (e.g. through the group that owns them). The catalog job may use up to 4 GB of memory,
-mostly page cache of the index it writes; the bot itself is limited to 1.2 GB.
+mostly page cache of the index it writes; the bot itself is limited to 3 GB: a send
+reads the whole book into memory, so the cap must clear the 700 MB upload limit
+with room for more than one at a time.
 
 ### Updating
 ```
