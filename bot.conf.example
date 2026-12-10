@@ -18,6 +18,11 @@ max_match_display = 250
 check_confirm_threshold = 20
 search_results_message_delay_seconds = 2.0
 
+# Optional: a self-hosted Bot API server (telegram-bot-api) raises the
+# upload limit from 50 MB to 2000 MB. Both URLs must be set together.
+#base_url = http://localhost:8081/bot
+#base_file_url = http://localhost:8081/file/bot
+
 # Optional: /ask, a free-form request answered by an LLM that searches the
 # catalog itself. Any OpenAI-compatible chat-completions endpoint with tool
 # calling works (OpenAI, OpenRouter, ...). Without api_key /ask is off.

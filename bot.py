@@ -57,6 +57,9 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 ALLOWED_USER_IDS: set[int] = set()
 INPX_FILES: list[str] = []
 BOT_TOKEN: str | None = None
+# Self-hosted Bot API server (telegram-bot-api); empty = api.telegram.org
+TELEGRAM_BASE_URL: str = ""
+TELEGRAM_BASE_FILE_URL: str = ""
 # Users let in with /invite (invitee id -> inviter id), kept next to
 # user_lang.json and added to ALLOWED_USER_IDS at startup. The Bot API
 # cannot look up a user by @username, so an invited handle (lowercased ->
@@ -134,8 +137,10 @@ CONVERTIBLE_INPUT_EXTS = frozenset(
     "fb2 fbz epub mobi azw azw3 prc pdb lit djvu pdf rtf docx odt txt chm cbz cbr".split()
 )
 
-# Telegram bots cannot upload documents larger than 50 MB.
+# Telegram bots cannot upload documents larger than 50 MB. A self-hosted
+# Bot API server (base_url / base_file_url in bot.conf) raises that to 2000 MB.
 TELEGRAM_DOC_LIMIT_BYTES = 50 * 1024 * 1024
+LOCAL_API_DOC_LIMIT_BYTES = 2000 * 1024 * 1024
 
 
 def format_mb(bytes_size: int) -> str:
@@ -238,7 +243,8 @@ def load_config() -> None:
     global ALLOWED_USER_IDS, INPX_FILES, BOT_TOKEN
     global MAX_MATCH_COLLECT, MAX_MATCH_DISPLAY
     global CHECK_CONFIRM_THRESHOLD, SEARCH_RESULTS_MESSAGE_DELAY_SECONDS
-    global LLM_CONFIG
+    global LLM_CONFIG, TELEGRAM_BASE_URL, TELEGRAM_BASE_FILE_URL
+    global TELEGRAM_DOC_LIMIT_BYTES
 
     section = inpx_common.read_bot_section(
         os.path.join(os.path.dirname(os.path.abspath(__file__)), "bot.conf")
@@ -290,6 +296,18 @@ def load_config() -> None:
         )
     except ValueError as e:
         raise RuntimeError(f"Invalid numeric value in [bot] section: {e}") from e
+
+    # Optional: a self-hosted Bot API server (telegram-bot-api) raises the
+    # upload limit from 50 MB to 2000 MB. Both URLs or neither.
+    TELEGRAM_BASE_URL = section.get("base_url", "").strip().rstrip("/")
+    TELEGRAM_BASE_FILE_URL = section.get("base_file_url", "").strip().rstrip("/")
+    if bool(TELEGRAM_BASE_URL) != bool(TELEGRAM_BASE_FILE_URL):
+        raise RuntimeError("base_url and base_file_url must be set together")
+    for url in (TELEGRAM_BASE_URL, TELEGRAM_BASE_FILE_URL):
+        if url and not url.startswith(("https://", "http://")):
+            raise RuntimeError("base_url / base_file_url must be http(s) URLs")
+    if TELEGRAM_BASE_URL:
+        TELEGRAM_DOC_LIMIT_BYTES = LOCAL_API_DOC_LIMIT_BYTES
 
     # Guardrails: reject configurations that cannot work at runtime.
     if not 1 <= MAX_MATCH_COLLECT <= 100_000:
@@ -2040,15 +2058,23 @@ def main() -> None:
     load_invited()
     i18n.load_user_langs()
 
-    application = (
+    builder = (
         ApplicationBuilder()
         .token(BOT_TOKEN)
         # One slow search/conversion/upload must not block other users, but
         # a flood of messages must not spawn unbounded catalog scans either.
         .concurrent_updates(5)
         .post_init(post_init)
-        .build()
     )
+    if TELEGRAM_BASE_URL:
+        # A self-hosted Bot API server: 2000 MB uploads instead of 50 MB
+        builder = (
+            builder
+            .base_url(TELEGRAM_BASE_URL)
+            .base_file_url(TELEGRAM_BASE_FILE_URL)
+            .local_mode(True)
+        )
+    application = builder.build()
     add_handlers(application)
     application.run_polling(drop_pending_updates=True)
 

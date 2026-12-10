@@ -1248,6 +1248,35 @@ class Wiring(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             load("111 222")
 
+    def test_local_bot_api_server_urls(self):
+        import configparser
+
+        def load(extra):
+            cfg = configparser.ConfigParser()
+            cfg.read_dict({"bot": {"token": "t", "allowed_user_ids": "1",
+                                   "inpx_files": "/x.inpx", **extra}})
+            with mock.patch.object(bot.inpx_common, "read_bot_section",
+                                   return_value=cfg["bot"]):
+                bot.load_config()
+            return (bot.TELEGRAM_BASE_URL, bot.TELEGRAM_BASE_FILE_URL,
+                    bot.TELEGRAM_DOC_LIMIT_BYTES)
+
+        for name in ("TELEGRAM_BASE_URL", "TELEGRAM_BASE_FILE_URL",
+                     "TELEGRAM_DOC_LIMIT_BYTES"):
+            self.addCleanup(setattr, bot, name, getattr(bot, name))
+
+        self.assertEqual(load({}), ("", "", 50 * 1024 * 1024))
+        self.assertEqual(
+            load({"base_url": "http://localhost:8081/bot/",
+                  "base_file_url": "http://localhost:8081/file/bot"}),
+            ("http://localhost:8081/bot", "http://localhost:8081/file/bot",
+             bot.LOCAL_API_DOC_LIMIT_BYTES),
+        )
+        with self.assertRaises(RuntimeError):  # one without the other
+            load({"base_url": "http://localhost:8081/bot"})
+        with self.assertRaises(RuntimeError):  # not http(s)
+            load({"base_url": "ftp://x/bot", "base_file_url": "ftp://x/file/bot"})
+
 
 class BusyConversion(unittest.IsolatedAsyncioTestCase):
     async def test_second_conversion_is_refused_not_queued(self):
