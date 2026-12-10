@@ -34,6 +34,7 @@ from telegram import (
 )
 from i18n import t
 from telegram.constants import ChatAction, ParseMode
+from telegram.request import HTTPXRequest
 from telegram.helpers import effective_message_type
 from telegram.ext import (
     ApplicationBuilder,
@@ -2067,9 +2068,15 @@ def main() -> None:
         .post_init(post_init)
     )
     if TELEGRAM_BASE_URL:
-        # A self-hosted Bot API server: 2000 MB uploads instead of 50 MB
+        # A local Bot API server uploads a file to Telegram only after it
+        # has fully arrived here, so the response can take minutes for a
+        # big book; with PTB's 5-second defaults the bot then reports a
+        # send as failed that actually went through.
         builder = (
             builder
+            .request(HTTPXRequest(read_timeout=600, write_timeout=600,
+                                  connect_timeout=30, connection_pool_size=8,
+                                  pool_timeout=10))
             .base_url(TELEGRAM_BASE_URL)
             .base_file_url(TELEGRAM_BASE_FILE_URL)
             .local_mode(True)
