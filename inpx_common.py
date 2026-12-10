@@ -381,29 +381,9 @@ def is_deleted_record(line: str, del_index: int | None) -> bool:
 # --- deleted records: replaced versions vs books taken off the site ---
 
 def title_key(author: str, title: str) -> int:
-    """A book's identity across versions and catalogs: author and title."""
+    """A book's identity across versions and catalogs: author and title.
+    A hash, valid only in the process that computed it."""
     return hash((author.strip().casefold(), title.strip().casefold()))
-
-
-def undeleted_title_keys(inpx_files: list[str]) -> set[int]:
-    """
-    title_key of every undeleted record in these catalogs (for the CSV
-    export). A deleted record with one of these keys is a version replaced
-    by another and stays hidden;
-    one without was taken off its library's site (often on a copyright
-    complaint) and is shown, marked. The keys are hashes, valid only in the
-    process that computed them. Errors propagate like iter_inpx_lines'.
-    """
-    keys: set[int] = set()
-    for path in inpx_files:
-        del_index = catalog_layout(path)[0]
-        for _, line in iter_inpx_lines(path):
-            if is_deleted_record(line, del_index):
-                continue
-            parts = split_record(line)
-            if len(parts) > 2:
-                keys.add(title_key(parts[0], parts[2]))
-    return keys
 
 
 # --- container member helpers ---
@@ -536,8 +516,9 @@ class LooseContainer:
     A member name is a file's path relative to the directory;
     "<wrapper>/<inner path>" addresses a file inside a rar or zip wrapper
     of the directory, read from the wrapper on demand (unrar for rar,
-    zipfile for zip). Names with '..' or absolute paths are refused, like
-    resolve_container_path refuses them for the container itself.
+    zipfile for zip). Names with '..' or absolute paths are refused, and so
+    are symlinks that leave the directory, like resolve_container_path
+    refuses them for the container itself.
     """
 
     def __init__(self, root: str):
@@ -547,11 +528,21 @@ class LooseContainer:
         self._rar: dict[str, set[str]] = {}
         self._magic: dict[str, str] = {}
 
+    def _contained(self, path: str) -> bool:
+        """The path is a file inside the root once symlinks are resolved:
+        a symlinked member must not serve a file from outside the library."""
+        if not os.path.isfile(path):
+            return False
+        # join(..., "") adds a trailing separator, except to "/" itself.
+        return os.path.realpath(path).startswith(
+            os.path.join(os.path.realpath(self.root), "")
+        )
+
     def _direct(self, name: str) -> str | None:
         if not name or name.startswith("/") or ".." in name.split("/"):
             return None
         path = os.path.join(self.root, *name.split("/"))
-        return path if os.path.isfile(path) else None
+        return path if self._contained(path) else None
 
     def _wrapper_kind(self, path: str) -> str:
         """"rar" or "zip" for a wrapper file: by extension, or — only for
@@ -582,7 +573,7 @@ class LooseContainer:
         parts = name.split("/")
         for i in range(len(parts) - 1, 0, -1):
             cand = os.path.join(self.root, *parts[:i])
-            if os.path.isfile(cand) and self._wrapper_kind(cand):
+            if self._contained(cand) and self._wrapper_kind(cand):
                 return cand, "/".join(parts[i:])
         return None
 

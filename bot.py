@@ -139,9 +139,12 @@ CONVERTIBLE_INPUT_EXTS = frozenset(
 )
 
 # Telegram bots cannot upload documents larger than 50 MB. A self-hosted
-# Bot API server (base_url / base_file_url in bot.conf) raises that to 2000 MB.
+# Bot API server (base_url / base_file_url in bot.conf) raises that, but the
+# bot reads a whole book into memory to send it (see _send_temp_file), so
+# what its MemoryMax survives is the real limit. shortcut: raise this only
+# together with a streaming upload (a temp dir the local server can read).
 TELEGRAM_DOC_LIMIT_BYTES = 50 * 1024 * 1024
-LOCAL_API_DOC_LIMIT_BYTES = 2000 * 1024 * 1024
+LOCAL_API_DOC_LIMIT_BYTES = 200 * 1024 * 1024
 
 
 def format_mb(bytes_size: int) -> str:
@@ -299,7 +302,7 @@ def load_config() -> None:
         raise RuntimeError(f"Invalid numeric value in [bot] section: {e}") from e
 
     # Optional: a self-hosted Bot API server (telegram-bot-api) raises the
-    # upload limit from 50 MB to 2000 MB. Both URLs or neither.
+    # upload limit from 50 MB to LOCAL_API_DOC_LIMIT_BYTES. Both URLs or neither.
     TELEGRAM_BASE_URL = section.get("base_url", "").strip().rstrip("/")
     TELEGRAM_BASE_FILE_URL = section.get("base_file_url", "").strip().rstrip("/")
     if bool(TELEGRAM_BASE_URL) != bool(TELEGRAM_BASE_FILE_URL):
@@ -518,10 +521,14 @@ def search_in_inpx_records(pattern: str, max_collect: int = 100, scan: bool = Tr
     return matches, False, failed
 
 
-def extract_and_convert_to_format(match: dict, target_format: str):
+def extract_and_convert_to_format(
+    match: dict, target_format: str, max_bytes: int | None = None
+):
     """
     For a single INPX match:
-      1) Extract the original book file (using extract_book_for_match)
+      1) Extract the original book file (using extract_book_for_match; with
+         max_bytes set, a bigger source raises BookTooBigError before any
+         conversion work — see extract_book_for_match)
       2) Convert it to the given format via `ebook-convert` (with timeout)
       3) Return (converted_path, converted_filename_for_telegram) on success
          or (None, None) on failure.
@@ -539,7 +546,7 @@ def extract_and_convert_to_format(match: dict, target_format: str):
         logger.warning("Refusing to convert source format %r", source_ext)
         return None, None
 
-    tmp_book_path, send_name = extract_book_for_match(match)
+    tmp_book_path, send_name = extract_book_for_match(match, max_bytes)
     if not tmp_book_path:
         return None, None
 
@@ -1523,11 +1530,20 @@ async def pickfmt(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await message.reply_text(t("convert_busy"))
         return
     async with CONVERT_LOCK:
-        tmp_out_path, send_name = await asyncio.to_thread(
-            extract_and_convert_to_format,
-            match,
-            target_format,
-        )
+        try:
+            tmp_out_path, send_name = await asyncio.to_thread(
+                extract_and_convert_to_format,
+                match,
+                target_format,
+                TELEGRAM_DOC_LIMIT_BYTES,
+            )
+        except BookTooBigError as e:
+            # The source alone is over the send limit: refuse before the
+            # conversion burns its five minutes of the only conversion slot.
+            # (A source under it can still convert into something too big;
+            # _send_temp_file catches that after the fact.)
+            await message.reply_text(_too_big_text(e.size))
+            return
 
     if not tmp_out_path:
         await message.reply_text(t("convert_failed", fmt=target_format.upper()))

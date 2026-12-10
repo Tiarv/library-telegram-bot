@@ -40,8 +40,9 @@ logger = logging.getLogger(__name__)
 # 5: one record per file across catalogs, 6: a replacement counts only with
 # its book file on disk, 7: loose containers list extension-less files
 # under each possible EXT, so those records index too, 8: unrar runs in a
-# UTF-8 locale, so members with non-ASCII names index too).
-INDEX_VERSION = 8
+# UTF-8 locale, so members with non-ASCII names index too, 9: the catalogs
+# are read once per build: rec gained tkey/fkey for the cleanup DELETEs).
+INDEX_VERSION = 9
 # The trigram tokenizer cannot look up shorter strings.
 MIN_INDEXED_LEN = 3
 _TMP_PREFIX, _TMP_SUFFIX = ".search-", ".db.tmp"
@@ -103,11 +104,7 @@ def is_current(path: str, sigs: list[dict]) -> bool:
 
 
 def _insert(con: sqlite3.Connection, batch: list[tuple]) -> None:
-    con.executemany("INSERT INTO rec VALUES (?, ?, ?, ?, ?)", batch)
-    con.executemany(
-        "INSERT INTO fts(rowid, lc) VALUES (?, ?)",
-        ((rowid, line.casefold()) for rowid, _, _, line, _ in batch),
-    )
+    con.executemany("INSERT INTO rec VALUES (?, ?, ?, ?, ?, ?, ?)", batch)
 
 
 def build(path: str, inpx_files: list[str], sigs: list[dict]) -> None:
@@ -139,8 +136,10 @@ def build(path: str, inpx_files: list[str], sigs: list[dict]) -> None:
                 PRAGMA synchronous = OFF;
                 CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT);
                 CREATE TABLE src(id INTEGER PRIMARY KEY, path TEXT, folder_index INTEGER);
+                -- tkey/fkey: a record's identity hashes (title_key; author,
+                -- title, ext, size), read only by the two DELETEs below.
                 CREATE TABLE rec(id INTEGER PRIMARY KEY, src INTEGER, inner TEXT, line TEXT,
-                                 withdrawn INTEGER);
+                                 withdrawn INTEGER, tkey INTEGER, fkey INTEGER);
                 -- size -1: no such file when the index was built
                 CREATE TABLE container(src INTEGER, relpath TEXT, size INTEGER, ctime REAL);
                 CREATE VIRTUAL TABLE fts USING fts5(
@@ -182,45 +181,52 @@ def build(path: str, inpx_files: list[str], sigs: list[dict]) -> None:
                 name = rec["inner_book_name"]
                 return members is not None and (name in members[0] or name in members[1])
 
-            # A deleted record is a replaced version only if a record replacing
-            # it can be sent: without that file the deleted copy is the book here.
-            undeleted = {
-                inpx_common.title_key(rec["author"], rec["title"])
-                for src_id, inpx_path, del_index, folder_index in catalogs
-                for _, _, deleted, rec in records(inpx_path, del_index, folder_index)
-                if not deleted and book_on_disk(src_id, inpx_path, rec)
-            }
-
-            rowid = left_out = replaced = withdrawn = same_file = 0
-            # (author, title, ext, size) of every record indexed so far, as hashes
-            indexed_files: set[int] = set()
+            # One read of the catalogs: every record whose book /get could
+            # send goes in. Which of them replace a deleted version or repeat
+            # an already indexed file can only be known once all of them are.
+            indexed = left_out = 0
             for src_id, inpx_path, del_index, folder_index in catalogs:
                 batch: list[tuple] = []
                 for inner, line, deleted, rec in records(inpx_path, del_index, folder_index):
-                    # A deleted version replaced by another would only add a duplicate.
-                    if deleted and inpx_common.title_key(rec["author"], rec["title"]) in undeleted:
-                        replaced += 1
-                        continue
                     # Records whose book /get could not send are never shown.
+                    # Checked first: a copy without its file must never hide one with it.
                     if not book_on_disk(src_id, inpx_path, rec):
                         left_out += 1
                         continue
-                    # Checked only now: a copy without its file must never hide one with it.
                     size = rec["fields"][6].strip()  # SIZE, field 7 in every known layout
-                    if size:
-                        file_key = hash((rec["author"].casefold(), rec["title"].casefold(),
-                                         rec["ext"].casefold(), size))
-                        if file_key in indexed_files:
-                            same_file += 1
-                            continue
-                        indexed_files.add(file_key)
-                    rowid += 1
-                    withdrawn += deleted
-                    batch.append((rowid, src_id, inner, line.rstrip("\r\n"), int(deleted)))
+                    indexed += 1
+                    batch.append((
+                        indexed, src_id, inner, line.rstrip("\r\n"), int(deleted),
+                        inpx_common.title_key(rec["author"], rec["title"]),
+                        # No size: no file identity, every version stays its own record.
+                        hash((rec["author"].casefold(), rec["title"].casefold(),
+                              rec["ext"].casefold(), size)) if size else None,
+                    ))
                     if len(batch) >= _BATCH:
                         _insert(con, batch)
                         batch.clear()
                 _insert(con, batch)
+            # A deleted record is a replaced version only if a record
+            # replacing it can be sent: both are in; drop the deleted ones.
+            replaced = con.execute(
+                "DELETE FROM rec WHERE withdrawn AND tkey IN "
+                "(SELECT tkey FROM rec WHERE NOT withdrawn)"
+            ).rowcount
+            # The same file (same author, title, format and size) in several
+            # catalogs is one record: the first copy indexed stays.
+            same_file = con.execute(
+                "DELETE FROM rec WHERE fkey IS NOT NULL AND id NOT IN "
+                "(SELECT MIN(id) FROM rec WHERE fkey IS NOT NULL GROUP BY fkey)"
+            ).rowcount
+            # The trigram index over what survived, straight out of the database.
+            con.executemany(
+                "INSERT INTO fts(rowid, lc) VALUES (?, ?)",
+                ((rid, line.casefold())
+                 for rid, line in con.execute("SELECT id, line FROM rec ORDER BY id")),
+            )
+            kept, withdrawn = con.execute(
+                "SELECT COUNT(*), COALESCE(SUM(withdrawn), 0) FROM rec"
+            ).fetchone()
             con.execute(
                 "INSERT INTO meta VALUES ('state', ?)", (json.dumps(_state(sigs)),)
             )
@@ -238,7 +244,7 @@ def build(path: str, inpx_files: list[str], sigs: list[dict]) -> None:
             "Search index built: %d records (%d of them taken off their library's site); "
             "left out: %d replaced versions, %d without a book file on disk, "
             "%d copies of a file already indexed -> %s",
-            rowid, withdrawn, replaced, left_out, same_file, path,
+            kept, withdrawn, replaced, left_out, same_file, path,
         )
     finally:
         if tmp:

@@ -30,8 +30,6 @@ import sys
 import zipfile
 from collections import Counter
 
-from inpx_common import decode_inpx_bytes
-
 from inpx_common import BOOK_EXTS, LooseContainer
 
 SEP = "\x04"
@@ -172,21 +170,6 @@ def _pick_member(names: list[str]) -> str | None:
 
     books = [n for n in names if "." in os.path.basename(n)]
     return min(books, key=rank) if books else None
-
-
-def _magic_kind(path: str) -> str:
-    """rar or zip for a file without extension, "" for anything else:
-    a bookz "(fmt)" name can claim any format while the file is an archive."""
-    try:
-        with open(path, "rb") as f:
-            head = f.read(8)
-    except OSError:
-        return ""
-    if head.startswith(b"Rar!\x1a\x07"):
-        return "rar"
-    if head.startswith(b"PK\x03\x04"):
-        return "zip"
-    return ""
 
 
 def describe(path: str, rel: str,

@@ -9,7 +9,8 @@ import zipfile
 from unittest import mock
 
 import generate_catalog as gc
-import inpx_common
+
+from testhelpers import add_book_files
 
 
 COMMON = "AUTHOR;GENRE;TITLE;SERIES;SERNO;FILE;SIZE;LIBID;DEL;EXT;DATE;"
@@ -20,21 +21,6 @@ def record(title, deleted="0", tail=("", "fb2-000001-000200.zip", "ru")):
         ["Lem", "sf", title, "", "", "100", "1", "100", deleted, "fb2", "2020-01-01",
          *tail]
     ) + "\r\n"
-
-
-def add_book_files(inpx_path):
-    """Write every record's book file into its container, as a library on disk has them."""
-    names = inpx_common.read_inpx_field_names(inpx_path)
-    folder = inpx_common.field_index_from_names(names, "FOLDER", inpx_common.DEFAULT_FOLDER_INDEX)
-    books = {}
-    for inner, line in inpx_common.iter_inpx_lines(inpx_path):
-        rec = inpx_common.parse_inpx_record(line, folder, inner)
-        if rec:
-            books.setdefault(rec["container_relpath"], []).append(rec["inner_book_name"])
-    for relpath, members in books.items():
-        with zipfile.ZipFile(os.path.join(os.path.dirname(inpx_path), relpath), "w") as zf:
-            for member in members:
-                zf.writestr(member, "book")
 
 
 class Generator(unittest.TestCase):
@@ -100,14 +86,14 @@ class Generator(unittest.TestCase):
             f.write(f"[bot]\ninpx_files = {self.inpx}, {other}\n")
         self.write_inpx("a.inp", record("Solaris"))
         self.write_inpx("b.inp", record("Eden"), path=other)
-        real = gc.inpx_columns
+        real = gc.inpx_columns_and_undeleted
 
-        def columns_then_lose_other(path):
-            if path == self.inpx:
-                os.remove(other)
-            return real(path)
+        def columns_then_lose_other(files):
+            # the mount drops after main() checked the files, before the read
+            os.remove(other)
+            return real(files)
 
-        with mock.patch.object(gc, "inpx_columns", columns_then_lose_other):
+        with mock.patch.object(gc, "inpx_columns_and_undeleted", columns_then_lose_other):
             with self.assertRaises(FileNotFoundError):
                 gc.main()
         self.assertIsNone(self.meta())

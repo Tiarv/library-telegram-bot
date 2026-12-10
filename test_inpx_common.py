@@ -333,6 +333,20 @@ class LooseContainer(unittest.TestCase):
                     with self.assertRaises(KeyError):
                         cf.getinfo(name)
 
+    def test_symlinks_leaving_the_tree_are_refused(self):
+        # The tree is third-party data like the INPX itself: a symlinked
+        # member must not serve a file from outside the library.
+        outside = os.path.join(os.path.dirname(self.root), "secret.fb2")
+        with open(outside, "wb") as f:
+            f.write(b"secret")
+        os.symlink(outside, os.path.join(self.root, "2003", "2003-05-19", "link.fb2"))
+        os.symlink(os.path.dirname(outside), os.path.join(self.root, "2003", "evil"))
+        with ic.open_container(self.root) as cf:
+            for name in ("2003/2003-05-19/link.fb2", "2003/evil/secret.fb2"):
+                with self.subTest(name=name):
+                    with self.assertRaises(KeyError):
+                        cf.read(name)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -113,35 +113,58 @@ def cleanup_old_parts(current_parts: List[str]) -> None:
 
 # --- Column naming ---
 
-def inpx_columns(inpx_path: str) -> List[str]:
+def inpx_columns_and_undeleted(
+    inpx_files: List[str],
+) -> tuple[Dict[str, List[str]], set]:
     """
-    Column names for one INPX, one per field position, as many as its
-    longest record has: the structure.info name (upper-cased, the way
-    field_index_from_names reads it), or 'FieldN' where there is none.
+    One read of every INPX for what the write pass needs up front:
 
-    Rows are written by these names, so two libraries with different
-    layouts each land in the right columns of the shared CSV.
+    * per catalog, its column names: one per field position, as many as its
+      longest record has — the structure.info name (upper-cased, the way
+      field_index_from_names reads it), or 'FieldN' where there is none.
+      Rows are written by these names, so two libraries with different
+      layouts each land in the right columns of the shared CSV.
+    * across all of them, the title keys of every undeleted record: a
+      deleted record with one of them is a version replaced by another and
+      is left out of the export; without one it was taken off its library's
+      site (often on a copyright complaint) and is kept, its DEL column
+      saying so (see _catalog_rows).
 
-    Names are formula-sanitised: structure.info is third-party data,
-    exactly like the record values.
+    Column names are formula-sanitised: structure.info is third-party
+    data, exactly like the record values.
     """
-    # shortcut: decompresses the whole INPX a second time (the write pass
-    # reads it again); merging the passes would need positional rows (which
-    # break by-name column mapping across libraries) or the whole catalog
-    # buffered on disk. Runs only when a catalog changed.
-    max_fields = 0
-    for _, line in inpx_common.iter_inpx_lines(inpx_path):
-        parts = inpx_common.split_record(line)
-        if parts is not None and len(parts) > max_fields:
-            max_fields = len(parts)
-
-    names = inpx_common.read_inpx_field_names(inpx_path) or []
-    return [
-        inpx_common.sanitize_csv_cell(
-            (names[i].strip().upper() if i < len(names) else "") or f"Field{i + 1}"
+    # shortcut: each INPX is decompressed once here and once more in the
+    # write pass (_catalog_rows reads it again); merging those two would
+    # need positional rows (which break by-name column mapping across
+    # libraries) or the whole catalog buffered on disk. Runs only when a
+    # catalog changed.
+    columns: Dict[str, List[str]] = {}
+    undeleted: set = set()
+    for inpx_path in inpx_files:
+        # No isfile() filter here or in the write pass: a catalog that
+        # vanished since main() checked must fail the run, not be left out
+        # of a catalog marked valid.
+        logger.info("Reading the column layout of INPX: %s", inpx_path)
+        names = inpx_common.read_inpx_field_names(inpx_path) or []
+        del_index = inpx_common.field_index_from_names(
+            names, "DEL", inpx_common.DEFAULT_DEL_INDEX
         )
-        for i in range(max_fields)
-    ]
+        max_fields = 0
+        for _, line in inpx_common.iter_inpx_lines(inpx_path):
+            parts = inpx_common.split_record(line)
+            if parts is None:
+                continue
+            if len(parts) > max_fields:
+                max_fields = len(parts)
+            if not inpx_common.is_deleted_record(line, del_index) and len(parts) > 2:
+                undeleted.add(inpx_common.title_key(parts[0], parts[2]))
+        columns[inpx_path] = [
+            inpx_common.sanitize_csv_cell(
+                (names[i].strip().upper() if i < len(names) else "") or f"Field{i + 1}"
+            )
+            for i in range(max_fields)
+        ]
+    return columns, undeleted
 
 
 # --- Catalog generation ---
@@ -170,7 +193,7 @@ def _catalog_rows(inpx_files: List[str], columns: Dict[str, List[str]], undelete
         # Replaced versions are left out, books taken off the site are kept
         # (their DEL column says so). Unlike the search index, which lists
         # only books on disk, any undeleted twin counts as the replacement.
-        # `undeleted`: inpx_common.undeleted_title_keys.
+        # `undeleted`: the title keys of inpx_columns_and_undeleted.
         del_index = inpx_common.catalog_layout(inpx_path)[0]
 
         # No try/except here on purpose: a read or write error must
@@ -200,7 +223,10 @@ def _catalog_rows(inpx_files: List[str], columns: Dict[str, List[str]], undelete
 
 
 def generate_catalog_parts(
-    inpx_files: List[str], generation_stamp: str, undeleted: set
+    inpx_files: List[str],
+    generation_stamp: str,
+    columns: Dict[str, List[str]],
+    undeleted: set,
 ) -> List[str]:
     """
     Generate catalog in multiple parts:
@@ -208,16 +234,16 @@ def generate_catalog_parts(
       cache/catalog-part02-<generation_stamp>.csv.zip
       ...
 
+    `columns` and `undeleted` come from inpx_columns_and_undeleted: the
+    column layout of every INPX and the title keys of its undeleted
+    records, read before the write pass begins.
+
     Returns a list of absolute paths to the zip files. Old-generation
     parts are NOT touched here; they are cleaned up only after the new
     metadata has been saved (see cleanup_old_parts).
     """
     os.makedirs(CACHE_DIR, exist_ok=True)
 
-    logger.info("Reading the column layout of every INPX...")
-    # No isfile() filter here or below: a catalog that vanished since main()
-    # checked must fail the run, not be left out of a catalog marked valid.
-    columns = {path: inpx_columns(path) for path in inpx_files}
     if not any(columns.values()):
         logger.warning("No INPX records found; catalog will be empty.")
 
@@ -339,8 +365,9 @@ def regenerate(inpx_files: List[str]) -> None:
     before = os.listdir(CACHE_DIR) if os.path.isdir(CACHE_DIR) else []
     generation_stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
     try:
+        columns, undeleted = inpx_columns_and_undeleted(inpx_files)
         part_paths = generate_catalog_parts(
-            inpx_files, generation_stamp, inpx_common.undeleted_title_keys(inpx_files)
+            inpx_files, generation_stamp, columns, undeleted
         )
         if not part_paths:
             logger.error("Failed to generate any catalog parts.")

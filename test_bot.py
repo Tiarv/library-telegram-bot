@@ -17,27 +17,14 @@ import inpx_common
 from telegram.constants import ParseMode
 from telegram.error import NetworkError, RetryAfter, TimedOut
 
+from testhelpers import add_book_files
+
 
 def record(title, deleted="0", folder=None):
     """One INPX line; `folder` adds the INSNO;FOLDER columns (fields 12, 13)."""
     fields = ["Lem", "sf", title, "", "", "100", "1", "100", deleted, "fb2", "2020-01-01"]
     fields += ["", folder, "ru"] if folder else ["ru", "", ""]
     return "\x04".join(fields) + "\r\n"
-
-
-def add_book_files(inpx_path):
-    """Write every record's book file into its container, as a library on disk has them."""
-    names = inpx_common.read_inpx_field_names(inpx_path)
-    folder = inpx_common.field_index_from_names(names, "FOLDER", inpx_common.DEFAULT_FOLDER_INDEX)
-    books = {}
-    for inner, line in inpx_common.iter_inpx_lines(inpx_path):
-        rec = inpx_common.parse_inpx_record(line, folder, inner)
-        if rec:
-            books.setdefault(rec["container_relpath"], []).append(rec["inner_book_name"])
-    for relpath, members in books.items():
-        with zipfile.ZipFile(os.path.join(os.path.dirname(inpx_path), relpath), "w") as zf:
-            for member in members:
-                zf.writestr(member, "book")
 
 
 def fake_update(text):
@@ -745,6 +732,24 @@ class TooBig(unittest.IsolatedAsyncioTestCase):
             side_effect=bot.BookTooBigError(80 * 1024 * 1024),
         ):
             await bot.pickfmt(update, SimpleNamespace(args=["1"]))
+        self.assertIn("80.00 MB", update.effective_message.reply_text.await_args[0][0])
+
+
+class ConvertTooBig(unittest.IsolatedAsyncioTestCase):
+    async def test_oversized_source_is_refused_before_the_conversion(self):
+        bot.MATCH_CACHE[(1, 1)] = (
+            [{"ext": "pdf", "inner_book_name": "100.pdf"}],
+            False,
+            "aaaaaaaa",
+        )
+        self.addCleanup(bot.MATCH_CACHE.clear)
+        update = fake_update("/get 1 epub")
+        with mock.patch.object(
+            bot,
+            "extract_book_for_match",
+            side_effect=bot.BookTooBigError(80 * 1024 * 1024),
+        ):
+            await bot.pickfmt(update, SimpleNamespace(args=["1", "epub"]))
         self.assertIn("80.00 MB", update.effective_message.reply_text.await_args[0][0])
 
 
