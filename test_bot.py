@@ -1,6 +1,5 @@
 """Run with: python3 -m unittest (needs python-telegram-bot installed)"""
 import asyncio
-import functools
 import json
 import os
 import subprocess
@@ -889,9 +888,17 @@ class Extract(unittest.TestCase):
         with open(path, "rb") as f:
             self.assertEqual(f.read(), self.BOOK)
 
-    def test_book_over_the_cap_is_refused_and_leaves_no_temp_file(self):
-        capped = functools.partial(bot.inpx_common.copy_member_stream, cap=10)
-        with mock.patch.object(bot.inpx_common, "copy_member_stream", capped):
+    def test_the_extraction_cap_follows_the_callers_limit(self):
+        # A book between the 200 MB default cap and the send limit (700 MB
+        # with a local Bot API server) must extract, not fail with a
+        # misleading "extract failed"; without a limit the (here tiny,
+        # patched) default cap still refuses, and leaves no temp file.
+        with mock.patch.object(bot.inpx_common, "MAX_EXTRACT_BYTES", 5):
+            path, name = bot.extract_book_for_match(self.match, max_bytes=100)
+            self.assertEqual(name, "100.fb2")
+            with open(path, "rb") as f:
+                self.assertEqual(f.read(), self.BOOK)
+            os.remove(path)
             with self.assertLogs(bot.logger, "WARNING"):
                 self.assertEqual(bot.extract_book_for_match(self.match), (None, None))
         self.assertEqual(os.listdir(self.tmp), [])

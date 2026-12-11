@@ -138,6 +138,29 @@ class Loop(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.answer, "sorry")
         self.assertTrue(world.tool_outputs()[0].startswith("error:"))
 
+    async def test_booleans_and_strings_are_not_record_ids(self):
+        # bool is an int subclass: `true` used to pick record 1.
+        world = FakeWorld([
+            call("search_catalog", {"queries": ["солярис"]}),
+            call("finish", {"answer": "ok", "record_ids": [True, False, "1", 1]}),
+        ])
+        result = await world.run()
+        self.assertEqual(result.records, [SOLARIS])
+
+    async def test_more_queries_than_allowed_are_cut_and_said_so(self):
+        queries = [f"q{i}" for i in range(1, llm_search.MAX_QUERIES_PER_CALL + 3)]
+        world = FakeWorld([
+            call("search_catalog", {"queries": queries}),
+            call("finish", {"answer": "ok", "record_ids": [1]}),
+        ])
+        await world.run()
+        output = world.tool_outputs()[0]
+        self.assertIn(
+            f"note: only the first {llm_search.MAX_QUERIES_PER_CALL} queries were run",
+            output,
+        )
+        self.assertNotIn(f'query "{queries[-1]}"', output)  # the rest were not run
+
     async def test_arguments_of_the_wrong_shape_are_survived(self):
         searched = []
         world = FakeWorld([
@@ -181,6 +204,12 @@ class UsageAndResponsesApi(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((used.calls, used.input, used.cached, used.output), (2, 2000, 800, 200))
         # 1200 uncached at $1, 800 cached at $0.10, 200 output at $10 per 1M
         self.assertAlmostEqual(used.cost((1.0, 0.10, 10.0)), 0.00328)
+
+    def test_cost_never_goes_negative(self):
+        # An endpoint can report more cached than input tokens.
+        usage = llm_search.Usage()
+        usage.input, usage.cached = 100, 200
+        self.assertAlmostEqual(usage.cost((1.0, 0.10, 10.0)), 200 * 0.10 / 1e6)
 
     async def test_responses_api_keeps_the_conversation_on_the_server(self):
         def response(rid, name, args):

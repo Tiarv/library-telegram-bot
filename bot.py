@@ -659,7 +659,12 @@ def extract_book_for_match(match: dict, max_bytes: int | None = None):
             extracted = False
             try:
                 with os.fdopen(fd, "wb") as out, cf.open(member_name, "r") as src:
-                    inpx_common.copy_member_stream(src, out)
+                    # The caller's send limit is the extraction cap: with a
+                    # local Bot API server it is 700 MB, above the zip-bomb
+                    # default in inpx_common.
+                    inpx_common.copy_member_stream(
+                        src, out, cap=max_bytes or inpx_common.MAX_EXTRACT_BYTES
+                    )
                 extracted = True
             finally:
                 if not extracted:

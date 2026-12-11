@@ -49,8 +49,9 @@ INPX_METADATA_BASENAMES = {"structure.info", "collection.info", "version.info"}
 # modern catalogs decode correctly.
 INPX_ENCODINGS = ("utf-8", "cp1251")
 
-# Hard cap for extracting a single book from its container (guards against
-# zip bombs; anything larger cannot be sent by a bot anyway).
+# Default cap for extracting a single book from its container (guards
+# against zip bombs) when the caller sets no limit; /get passes its send
+# limit instead, which a local Bot API server raises to 700 MB.
 MAX_EXTRACT_BYTES = 200 * 1024 * 1024
 
 # unrar transliterates non-ASCII member names to "?" in a non-UTF-8

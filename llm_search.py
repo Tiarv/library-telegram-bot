@@ -196,7 +196,8 @@ class Usage:
     def cost(self, prices: tuple[float, ...]) -> float:
         p_input, p_cached, p_output = prices[:3]
         per_1k_searches = prices[3] if len(prices) > 3 else 0.0
-        return ((self.input - self.cached) * p_input + self.cached * p_cached
+        # An endpoint can report more cached than input tokens: no negative costs.
+        return (max(0, self.input - self.cached) * p_input + self.cached * p_cached
                 + self.output * p_output) / 1e6 + self.web_searches * per_1k_searches / 1000
 
 
@@ -497,6 +498,9 @@ async def run(
         if not isinstance(queries, list):
             return "error: queries must be a list of strings"
         queries = [q for q in queries if isinstance(q, str) and q.strip()]
+        # The system prompt says "send all your guesses in one call": say
+        # when that was too many, instead of silently dropping the rest.
+        dropped = len(queries) > MAX_QUERIES_PER_CALL
         queries = queries[:MAX_QUERIES_PER_CALL]
         if not queries:
             return "error: give at least one query"
@@ -518,6 +522,11 @@ async def run(
                 shown[record_id] = rec
                 lines.append(describe_record(record_id, rec))
             out.append("\n".join(lines))
+        if dropped:
+            out.append(
+                f"note: only the first {MAX_QUERIES_PER_CALL} queries were run; "
+                "resend the rest in another call"
+            )
         return "\n\n".join(out)
 
     async def open_page(args: dict) -> str:
@@ -536,7 +545,9 @@ async def run(
 
     def finish(args: dict) -> Result:
         answer = args.get("answer") if isinstance(args.get("answer"), str) else ""
-        ids = [i for i in args.get("record_ids") or [] if isinstance(i, int) and i in shown]
+        # bool is an int subclass: a model's `true` must not pick record 1.
+        ids = [i for i in args.get("record_ids") or []
+               if isinstance(i, int) and not isinstance(i, bool) and i in shown]
         picked = [shown[i] for i in dict.fromkeys(ids)]
         external = []
         for item in args.get("external") or []:
