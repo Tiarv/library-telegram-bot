@@ -21,9 +21,13 @@ import json
 import logging
 import os
 import re
+import selectors
+import signal
 import struct
 import subprocess
 import tempfile
+import threading
+import time
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
 
@@ -67,6 +71,18 @@ MAX_EXTRACT_BYTES = 200 * 1024 * 1024
 # listings and extractions name members the same way everywhere.
 _UNRAR_ENV = {"LC_ALL": "C.UTF-8", "PATH": os.environ.get("PATH", "")}
 
+# A wrapper is third-party data, and unrar on a crafted one is untrusted
+# work: a solid archive can burn CPU for a very long time before its
+# first output byte, which no cap on emitted bytes can see (it would pin
+# one of the bot's few update workers). Every unrar run therefore gets a
+# deadline and its own process group, killed whole on breach, and every
+# captured listing is capped, or a crafted one would be buffered without
+# end. Generous for real libraries (a wrapper holds one book, and unrar
+# unpacks at tens of MB/s, well under the deadline for the 700 MB a
+# local Bot API server admits), bounded for hostile ones.
+UNRAR_TIMEOUT_SECONDS = 120
+_UNRAR_LIST_CAP_BYTES = 16 * 1024 * 1024
+
 _STREAM_COPY_CHUNK = 1024 * 1024
 
 # Field positions (0-based) assumed when an INPX has no structure.info.
@@ -82,6 +98,10 @@ DEFAULT_LANG_INDEX = 11
 
 class ExtractTooLargeError(Exception):
     """Raised when a container member exceeds MAX_EXTRACT_BYTES."""
+
+
+class ExtractTimedOutError(Exception):
+    """Raised when an unrar run crosses UNRAR_TIMEOUT_SECONDS."""
 
 
 def decode_inpx_bytes(raw: bytes) -> str:
@@ -465,8 +485,75 @@ def _zip64_record_size_fix(path: str) -> int | None:
     return start + record + 4
 
 
+def _kill_unrar_group(p: subprocess.Popen) -> None:
+    # SIGKILL, not SIGTERM: a run that crossed its bounds must not get a
+    # vote in how fast it leaves. The group covers children; unrar's own
+    # pid is the group id, because every run starts a new session.
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(p.pid, signal.SIGKILL)
+
+
+def _run_unrar(argv: list[str], cap: int, what: str) -> tuple[bytes, int] | None:
+    """
+    Run unrar and capture at most `cap` stdout bytes within
+    UNRAR_TIMEOUT_SECONDS. Returns (stdout, returncode), or None when
+    unrar cannot run or crosses a bound — its process group is killed
+    then, so a hostile wrapper cannot outlast or outgrow them.
+    """
+    try:
+        p = subprocess.Popen(
+            argv,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            env=_UNRAR_ENV,
+            start_new_session=True,
+        )
+    except OSError as e:  # no unrar, or not executable
+        logger.warning("Cannot %s (%s)", what, e)
+        return None
+    out = bytearray()
+    sel = selectors.DefaultSelector()
+    sel.register(p.stdout, selectors.EVENT_READ)
+    try:
+        deadline = time.monotonic() + UNRAR_TIMEOUT_SECONDS
+        while len(out) < cap:
+            remaining = deadline - time.monotonic()
+            # select() with a negative timeout would raise, so the
+            # remaining time is checked first; an empty result is the
+            # deadline arriving with no output.
+            if remaining <= 0 or not sel.select(remaining):
+                break
+            chunk = os.read(p.stdout.fileno(), 65536)
+            if not chunk:  # EOF: unrar closed its stdout
+                break
+            out += chunk
+        if len(out) >= cap:
+            logger.warning("Cannot %s: it emitted over %d bytes (killed)",
+                           what, cap)
+            return None
+        try:
+            # EOF does not promise the process left; the leftover deadline
+            # bounds a run that closed its stdout but lingers.
+            return bytes(out), p.wait(max(0.1, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            logger.warning("Cannot %s: it crossed its %ss deadline (killed)",
+                           what, UNRAR_TIMEOUT_SECONDS)
+            return None
+    finally:
+        if p.poll() is None:
+            _kill_unrar_group(p)
+        p.stdout.close()
+        p.wait()
+        sel.close()
+
+
 class _RarPipe:
-    """unrar's stdout as a readable, closeable file-like stream."""
+    """unrar's stdout as a readable, closeable file-like stream.
+
+    unrar runs in its own process group under the deadline: a hostile
+    solid wrapper can burn CPU before its first output byte, unseen by
+    copy_member_stream's cap on emitted bytes. Past the deadline the
+    group is killed and reads raise ExtractTimedOutError."""
 
     def __init__(self, wrapper: str, inner: str):
         self._p = subprocess.Popen(
@@ -474,17 +561,41 @@ class _RarPipe:
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             env=_UNRAR_ENV,
+            start_new_session=True,
         )
         self._f = self._p.stdout
+        self._timed_out = False
+        # A watchdog, not a read-time check: a read of an empty pipe
+        # blocks, so only a timer notices an unrar that stays silent.
+        self._watchdog = threading.Timer(UNRAR_TIMEOUT_SECONDS, self._expire)
+        self._watchdog.daemon = True
+        self._watchdog.start()
+
+    def _expire(self) -> None:
+        if self._p.poll() is None:
+            self._timed_out = True
+            _kill_unrar_group(self._p)
 
     def read(self, n: int = -1) -> bytes:
-        return self._f.read(n)
+        data = self._f.read(n)
+        if self._timed_out:
+            # unrar was killed mid-stream: whatever was read is truncated.
+            raise ExtractTimedOutError(
+                f"unrar crossed its {UNRAR_TIMEOUT_SECONDS}s deadline"
+            )
+        return data
 
     def close(self) -> None:
         try:
             self._f.close()
         finally:
+            # The consumer is done (or failed on the emitted-bytes cap);
+            # SIGPIPE would end unrar, but the group is killed regardless
+            # so close can never hang on a wedged run.
+            if self._p.poll() is None:
+                _kill_unrar_group(self._p)
             self._p.wait()
+            self._watchdog.cancel()
 
     def __enter__(self):
         return self
@@ -535,6 +646,7 @@ class LooseContainer:
         self._names: list[str] | None = None
         self._wrappers: dict[str, list[str]] | None = None
         self._rar: dict[str, set[str]] = {}
+        self._rar_sizes: dict[str, dict[str, int]] = {}
         self._magic: dict[str, str] = {}
 
     def _contained(self, path: str) -> bool:
@@ -589,26 +701,50 @@ class LooseContainer:
     def _rar_names(self, wrapper: str) -> set[str]:
         cached = self._rar.get(wrapper)
         if cached is None:
-            try:
-                # -idq would suppress the names too; the banner goes to
-                # stderr, the names to stdout.
-                out = subprocess.run(
-                    ["unrar", "lb", wrapper], capture_output=True,
-                    env=_UNRAR_ENV
-                )
-            except OSError as e:  # no unrar, or not executable
-                logger.warning("Cannot list %s (%s)", wrapper, e)
+            # -idq would suppress the names too; the banner goes to
+            # stderr, the names to stdout.
+            out = _run_unrar(["unrar", "lb", wrapper],
+                             _UNRAR_LIST_CAP_BYTES, f"list {wrapper}")
+            if out is None:
+                # unwelcome, unrunnable, or past the bounds (logged);
+                # an unlistable rar cannot be read at /get either
+                cached = set()
+            elif out[1] != 0:
+                # a rar that cannot even be listed cannot be read at
+                # /get either; make_inpx excludes it the same way
+                logger.warning("Cannot list %s (unrar rc=%d)",
+                               wrapper, out[1])
                 cached = set()
             else:
-                if out.returncode != 0:
-                    # a rar that cannot even be listed cannot be read at
-                    # /get either; make_inpx excludes it the same way
-                    logger.warning("Cannot list %s (unrar rc=%d)",
-                                   wrapper, out.returncode)
-                    cached = set()
-                else:
-                    cached = set(decode_inpx_bytes(out.stdout).splitlines())
+                cached = set(decode_inpx_bytes(out[0]).splitlines())
             self._rar[wrapper] = cached
+        return cached
+
+    def _rar_member_sizes(self, wrapper: str) -> dict[str, int]:
+        """Declared unpacked size of every member of a rar wrapper, from
+        unrar's technical listing: the preflight getinfo() reports, so a
+        member declaring more than the caller's cap is refused before
+        extraction starts. Empty when the listing is unusable (unrar
+        absent or a different implementation); getinfo() then falls back
+        to the wrapper's own size."""
+        cached = self._rar_sizes.get(wrapper)
+        if cached is None:
+            cached = {}
+            out = _run_unrar(["unrar", "lt", wrapper],
+                             _UNRAR_LIST_CAP_BYTES, f"list {wrapper}")
+            if out is not None and out[1] == 0:
+                name = None
+                for line in decode_inpx_bytes(out[0]).splitlines():
+                    if line.startswith("Name:"):
+                        name = line[5:].strip()
+                    elif name and line.startswith("Size:"):
+                        try:
+                            size = int(line[5:].strip())
+                        except ValueError:
+                            continue
+                        # duplicates: the largest declared copy decides
+                        cached[name] = max(cached.get(name, 0), size)
+            self._rar_sizes[wrapper] = cached
         return cached
 
     def _zip_names(self, wrapper: str) -> list[str]:
@@ -727,9 +863,12 @@ class LooseContainer:
             else:
                 if inner not in self._rar_names(wrapper):
                     raise KeyError(name)
-                # The member's own size is unknown without unpacking the
-                # wrapper; the wrapper's size stands in for the cap check.
-                info.file_size = os.path.getsize(wrapper)
+                # The member's declared unpacked size is the preflight
+                # against oversized books; when the listing gave none
+                # (a different unrar, a broken archive) the wrapper's
+                # own size stands in, as before.
+                info.file_size = self._rar_member_sizes(wrapper).get(
+                    inner, os.path.getsize(wrapper))
         return info
 
     def open(self, name: str, mode: str = "r"):

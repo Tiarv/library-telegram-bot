@@ -188,8 +188,9 @@ def describe(path: str, rel: str,
         best = _pick_member(names)
         if best is None:
             raise Skip("nothing readable inside " + (ext or "archive"))
-        # The wrapper's size stands in for the member's: the loose
-        # container reports the same in getinfo().
+        # The wrapper's size stands in for the member's here; the bot's
+        # getinfo() preflights with the member's declared unpacked size
+        # instead (unrar's listing), falling back to this stand-in.
         return f"{rel}/{best}", os.path.getsize(path), _ext(best).lower()
     if not ext:
         m = GUESS_EXT_RE.search(base)

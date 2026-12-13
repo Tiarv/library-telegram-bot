@@ -3,6 +3,7 @@ import io
 import os
 import struct
 import tempfile
+import time
 import unittest
 import zipfile
 from unittest import mock
@@ -370,6 +371,95 @@ class LooseContainer(unittest.TestCase):
                 with self.subTest(name=name):
                     with self.assertRaises(KeyError):
                         cf.read(name)
+
+
+class UnrarBounds(unittest.TestCase):
+    """unrar on a third-party wrapper is untrusted work: listing and
+    extraction are bounded in time and captured output, extraction is
+    killed as a process group, and getinfo() preflights with the member's
+    declared unpacked size. A fake unrar stands in, so the real binary is
+    not needed."""
+
+    MEMBER = "2003/2003-05-19/Wrap (html).rar/book.epub"
+    REL = "2003/2003-05-19/Wrap (html).rar"
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = os.path.join(tmp.name, "lib")
+        os.makedirs(os.path.join(self.root, "2003", "2003-05-19"))
+        self.rar = os.path.join(self.root, "2003", "2003-05-19",
+                                "Wrap (html).rar")
+        with open(self.rar, "wb") as f:
+            f.write(b"Rar!\x1a\x07\x00")
+        self.bin = os.path.join(tmp.name, "bin")
+        os.makedirs(self.bin)
+
+    def fake_unrar(self, script: str) -> None:
+        path = os.path.join(self.bin, "unrar")
+        with open(path, "w") as f:
+            f.write("#!/bin/sh\n" + script)
+        os.chmod(path, 0o755)
+        # _UNRAR_ENV captured PATH at import; point it at the fake first
+        patcher = mock.patch.dict(
+            ic._UNRAR_ENV,
+            {"PATH": self.bin + os.pathsep + ic._UNRAR_ENV["PATH"]})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_listing_past_the_deadline_lists_nothing(self):
+        self.fake_unrar("sleep 300\n")
+        with mock.patch.object(ic, "UNRAR_TIMEOUT_SECONDS", 0.5):
+            started = time.monotonic()
+            members = ic.LooseContainer(self.root).wrapper_members()
+        self.assertEqual(members[self.REL], [])
+        # the worker is freed at the deadline, not after the sleep
+        self.assertLess(time.monotonic() - started, 30)
+
+    def test_listing_past_the_output_cap_lists_nothing(self):
+        self.fake_unrar("yes 'AAAAAAAA'\n")
+        with mock.patch.object(ic, "_UNRAR_LIST_CAP_BYTES", 65536):
+            members = ic.LooseContainer(self.root).wrapper_members()
+        self.assertEqual(members[self.REL], [])
+
+    def test_extraction_past_the_deadline_raises(self):
+        self.fake_unrar(
+            'case "$1" in\n'
+            '  lb) printf "book.epub\\n"; exit 0;;\n'
+            '  lt) printf "Name: book.epub\\nType: File\\nSize: 7\\n"; exit 0;;\n'
+            '  p) printf "book"; sleep 300;;\n'  # emits, then stays silent
+            'esac\n'
+        )
+        with mock.patch.object(ic, "UNRAR_TIMEOUT_SECONDS", 0.5):
+            started = time.monotonic()
+            with ic.LooseContainer(self.root) as cf:
+                with self.assertRaises(ic.ExtractTimedOutError):
+                    cf.read(self.MEMBER)
+        self.assertLess(time.monotonic() - started, 30)
+
+    def test_getinfo_preflights_with_the_declared_size(self):
+        self.fake_unrar(
+            'case "$1" in\n'
+            '  lb) printf "book.epub\\n"; exit 0;;\n'
+            '  lt) printf "Name: book.epub\\nType: File\\nSize: 123456789\\n"; exit 0;;\n'
+            '  p) printf "book";;\n'
+            'esac\n'
+        )
+        with ic.LooseContainer(self.root) as cf:
+            self.assertEqual(cf.getinfo(self.MEMBER).file_size, 123456789)
+
+    def test_getinfo_falls_back_to_the_wrapper_size(self):
+        # a listing without sizes (another unrar, a broken archive) must
+        # not break getinfo: the wrapper's size stands in, as before
+        self.fake_unrar(
+            'case "$1" in\n'
+            '  lb) printf "book.epub\\n"; exit 0;;\n'
+            '  *) exit 1;;\n'
+            'esac\n'
+        )
+        with ic.LooseContainer(self.root) as cf:
+            self.assertEqual(cf.getinfo(self.MEMBER).file_size,
+                             os.path.getsize(self.rar))
 
 
 if __name__ == "__main__":
