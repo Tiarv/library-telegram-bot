@@ -910,6 +910,69 @@ class Extract(unittest.TestCase):
         self.assertEqual(os.listdir(self.tmp), [])
 
 
+class Exfiltration(unittest.TestCase):
+    """The report's attack, through the whole /get chain (record ->
+    container resolution -> open -> extract): a malicious record must not
+    read an ordinary file (bot.conf) of the catalog directory or its
+    entire parent, whatever container shape or EXT it claims."""
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        # <tmp>/library/lib/evil.inpx; the parent <tmp>/library is mixed-use
+        self.parent = os.path.join(self.dir.name, "library")
+        self.lib = os.path.join(self.parent, "lib")
+        mixed = os.path.join(self.parent, "mixed")
+        for d in (self.lib, mixed):
+            os.makedirs(d)
+        self.secret = b"token = 1:SECRETTOKEN"
+        for d in (self.parent, self.lib, mixed):
+            with open(os.path.join(d, "bot.conf"), "wb") as f:
+                f.write(self.secret)
+
+    def match_of(self, folder, fname, ext):
+        """The record the search would hand /get, parsed like one."""
+        inpx = os.path.join(self.lib, "evil.inpx")
+        with zipfile.ZipFile(inpx, "w") as zf:
+            zf.writestr(
+                "structure.info",
+                "AUTHOR;GENRE;TITLE;SERIES;SERNO;FILE;SIZE;LIBID;DEL;EXT;"
+                "DATE;INSNO;FOLDER;LANG",
+            )
+            zf.writestr("i.inp", "\x04".join(
+                ["A", "g", "T", "", "", fname, "1", "1", "0", ext,
+                 "2026", "", folder, "ru"]) + "\r\n")
+        _, folder_index, _ = inpx_common.catalog_layout(inpx)
+        for inner, line in inpx_common.iter_inpx_lines(inpx):
+            rec = inpx_common.parse_inpx_record(line, folder_index, inner)
+            if rec:
+                return {**rec, "inpx_path": inpx, "index_inner_name": inner}
+        self.fail("record did not parse")
+
+    def test_an_ordinary_file_is_never_the_book_nor_the_container(self):
+        # The container: a directory of the parent, the catalog directory
+        # itself, or the ordinary file itself.
+        for folder in ("mixed", "lib", "mixed/bot.conf"):
+            with self.subTest(folder=folder):
+                match = self.match_of(folder, "bot.conf", "conf")
+                self.assertEqual(bot.extract_book_for_match(match), (None, None))
+        # A book extension the record claims for the file changes nothing.
+        self.assertEqual(
+            bot.extract_book_for_match(self.match_of("mixed", "bot.conf", "fb2")),
+            (None, None),
+        )
+
+    def test_a_book_of_a_container_in_the_parent_still_extracts(self):
+        with zipfile.ZipFile(os.path.join(self.parent, "arch.zip"), "w") as zf:
+            zf.writestr("100.fb2", b"book")
+        path, name = bot.extract_book_for_match(
+            self.match_of("arch.zip", "100", "fb2"))
+        self.assertEqual(name, "100.fb2")
+        with open(path, "rb") as f:
+            self.assertEqual(f.read(), b"book")
+        os.remove(path)
+
+
 class Convert(unittest.TestCase):
     """extract_and_convert_to_format: subprocess call and temp cleanup."""
 
