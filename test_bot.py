@@ -1353,6 +1353,97 @@ def fake_callback(data):
     return update
 
 
+class ExpensiveOperations(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.admission = bot._ExpensiveOperationAdmission(2)
+        patcher = mock.patch.object(bot, "EXPENSIVE_OPERATIONS", self.admission)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_one_user_cannot_take_both_global_slots(self):
+        self.assertTrue(self.admission.try_acquire(1))
+        self.assertFalse(self.admission.try_acquire(1))
+        self.assertTrue(self.admission.try_acquire(2))
+        self.assertFalse(self.admission.try_acquire(3))
+        self.admission.release(2)
+        self.admission.release(1)
+
+    async def test_busy_user_cannot_start_book_retrieval(self):
+        bot.MATCH_CACHE[(1, 1)] = ([{"ext": "fb2"}], False, "aaaaaaaa")
+        self.addCleanup(bot.MATCH_CACHE.clear)
+        update = fake_update("/get 1")
+        self.assertTrue(self.admission.try_acquire(1))
+        try:
+            with mock.patch.object(
+                bot, "extract_book_for_match", side_effect=AssertionError
+            ) as extract:
+                await bot.pickfmt(update, SimpleNamespace(args=["1"]))
+        finally:
+            self.admission.release(1)
+        extract.assert_not_called()
+        self.assertIn("already running", update.effective_message.reply_text.await_args[0][0])
+
+    async def test_busy_user_cannot_start_catalog_export(self):
+        update = fake_update("/dump")
+        self.assertTrue(self.admission.try_acquire(1))
+        try:
+            with mock.patch.object(bot.os.path, "isdir", side_effect=AssertionError) as isdir:
+                await bot.export_cmd(update, None)
+        finally:
+            self.admission.release(1)
+        isdir.assert_not_called()
+        self.assertIn("already running", update.effective_message.reply_text.await_args[0][0])
+
+    async def test_busy_user_cannot_start_fallback_scan(self):
+        bot.PENDING_SCAN[(1, 1)] = ("aaaaaaaa", "solaris", False)
+        self.addCleanup(bot.PENDING_SCAN.clear)
+        update = fake_callback("scan:go:aaaaaaaa")
+        self.assertTrue(self.admission.try_acquire(1))
+        try:
+            with mock.patch.object(
+                bot, "_search_and_reply", side_effect=AssertionError
+            ) as search, mock.patch.object(bot, "ALLOWED_USER_IDS", {1}):
+                await bot.scan_callback(update, None)
+        finally:
+            self.admission.release(1)
+        search.assert_not_awaited()
+        self.assertIn("already running", update.effective_message.reply_text.await_args[0][0])
+
+
+class UploadMemoryBudget(unittest.IsolatedAsyncioTestCase):
+    def test_local_limit_allows_one_large_upload_not_two(self):
+        budget = bot._UploadMemoryBudget(bot.UPLOAD_MEMORY_BUDGET_BYTES)
+        first = budget.try_reserve(bot.LOCAL_API_DOC_LIMIT_BYTES)
+        self.assertIsNotNone(first)
+        self.assertIsNone(budget.try_reserve(bot.LOCAL_API_DOC_LIMIT_BYTES))
+        budget.release(first)
+        self.assertEqual(budget.in_use, 0)
+
+    def test_default_limit_preserves_two_small_uploads(self):
+        budget = bot._UploadMemoryBudget(bot.UPLOAD_MEMORY_BUDGET_BYTES)
+        charges = [budget.try_reserve(50 * 1024 * 1024) for _ in range(2)]
+        self.assertNotIn(None, charges)
+        for charge in charges:
+            budget.release(charge)
+        self.assertEqual(budget.in_use, 0)
+
+    async def test_exhausted_budget_refuses_before_file_read(self):
+        budget = bot._UploadMemoryBudget(2)
+        charge = budget.try_reserve(1)
+        self.assertIsNotNone(charge)
+        file = mock.Mock()
+        message = SimpleNamespace(
+            reply_text=mock.AsyncMock(), reply_document=mock.AsyncMock()
+        )
+        with mock.patch.object(bot, "UPLOAD_MEMORY_BUDGET", budget):
+            sent = await bot._send_open_file(message, file, 1, "book.fb2", "book")
+        self.assertFalse(sent)
+        file.read.assert_not_called()
+        message.reply_document.assert_not_awaited()
+        self.assertIn("large file", message.reply_text.await_args[0][0])
+        budget.release(charge)
+
+
 class Ask(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         for patcher in (

@@ -7,6 +7,7 @@ import re
 import secrets
 import logging
 import contextlib
+import functools
 import zipfile
 import asyncio
 import tempfile
@@ -113,6 +114,72 @@ PENDING_SCAN: dict[tuple[int, int], tuple[str, str, bool]] = {}
 # ebook-convert is CPU- and memory-hungry: never run two at once.
 CONVERT_LOCK = asyncio.Lock()
 
+# Retrievals, catalog exports and fallback scans can each occupy an update
+# worker for minutes. Keep most of the five update slots available, and do not
+# let one user consume both expensive-operation slots.
+MAX_EXPENSIVE_OPERATIONS = 2
+
+
+class _ExpensiveOperationAdmission:
+    """Non-queuing admission, accessed only from the application's event loop."""
+
+    def __init__(self, limit: int):
+        self.limit = limit
+        self.active = 0
+        self.users: set[int] = set()
+
+    def try_acquire(self, user_id: int | None) -> bool:
+        # There is no await between checking and recording the reservation,
+        # making this atomic with respect to other application tasks.
+        if self.active >= self.limit:
+            return False
+        if user_id is not None and user_id in self.users:
+            return False
+        self.active += 1
+        if user_id is not None:
+            self.users.add(user_id)
+        return True
+
+    def release(self, user_id: int | None) -> None:
+        if self.active <= 0:
+            raise RuntimeError("expensive-operation reservation underflow")
+        self.active -= 1
+        if user_id is not None:
+            self.users.remove(user_id)
+
+
+EXPENSIVE_OPERATIONS = _ExpensiveOperationAdmission(MAX_EXPENSIVE_OPERATIONS)
+
+
+@contextlib.asynccontextmanager
+async def _admit_expensive_operation(update: Update, message):
+    user = update.effective_user
+    user_id = user.id if user is not None else None
+    if not EXPENSIVE_OPERATIONS.try_acquire(user_id):
+        await message.reply_text(t("operation_busy"))
+        yield False
+        return
+    try:
+        yield True
+    finally:
+        EXPENSIVE_OPERATIONS.release(user_id)
+
+
+def _limit_expensive_operation(handler):
+    """Apply shared, non-queuing admission to an expensive update handler."""
+
+    @functools.wraps(handler)
+    async def wrapped(update: Update, context: ContextTypes.DEFAULT_TYPE):
+        message = update.effective_message
+        if message is None:
+            return await handler(update, context)
+        async with _admit_expensive_operation(update, message) as admitted:
+            if not admitted:
+                return None
+            return await handler(update, context)
+
+    return wrapped
+
 CACHE_DIR = inpx_common.CACHE_DIR
 CATALOG_META_PATH = inpx_common.CATALOG_META_PATH
 SEARCH_INDEX_PATH = inpx_common.SEARCH_INDEX_PATH
@@ -147,12 +214,38 @@ CONVERTIBLE_INPUT_EXTS = frozenset(
 # Telegram bots cannot upload documents larger than 50 MB. A self-hosted
 # Bot API server (base_url / base_file_url in bot.conf) raises that to
 # LOCAL_API_DOC_LIMIT_BYTES, sized so the whole library fits under it.
-# The bot reads a whole book into memory to send it (see _send_temp_file;
-# twice over: the bytes and PTB's copy), so the service's MemoryMax must
-# clear this with room for more than one send. shortcut: a streaming
-# upload (a temp dir the local server can read) would drop that coupling.
+# The bot reads a whole book into memory to send it (see _send_open_file;
+# twice over: the bytes and PTB's copy). Charge both copies against an
+# aggregate budget below the service's 2560 MiB MemoryHigh, leaving 1 GiB
+# for the interpreter, search state and request overhead. At the local API
+# limit one upload fits, but a second one is refused before either file read.
 TELEGRAM_DOC_LIMIT_BYTES = 50 * 1024 * 1024
 LOCAL_API_DOC_LIMIT_BYTES = 700 * 1024 * 1024
+UPLOAD_BUFFER_COPIES = 2
+UPLOAD_MEMORY_BUDGET_BYTES = 1536 * 1024 * 1024
+
+
+class _UploadMemoryBudget:
+    """Track estimated live upload buffers without queuing update workers."""
+
+    def __init__(self, limit: int):
+        self.limit = limit
+        self.in_use = 0
+
+    def try_reserve(self, file_size: int) -> int | None:
+        charge = file_size * UPLOAD_BUFFER_COPIES
+        if charge > self.limit - self.in_use:
+            return None
+        self.in_use += charge
+        return charge
+
+    def release(self, charge: int) -> None:
+        if charge > self.in_use:
+            raise RuntimeError("upload-memory reservation underflow")
+        self.in_use -= charge
+
+
+UPLOAD_MEMORY_BUDGET = _UploadMemoryBudget(UPLOAD_MEMORY_BUDGET_BYTES)
 
 
 def format_mb(bytes_size: int) -> str:
@@ -1433,7 +1526,10 @@ async def scan_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         await message.reply_text(t("scan_cancelled"))
         return
     _, pattern, show_all = pending
-    await _search_and_reply(update, message, pattern, show_all, scan=True)
+    async with _admit_expensive_operation(update, message) as admitted:
+        if not admitted:
+            return
+        await _search_and_reply(update, message, pattern, show_all, scan=True)
 
 
 async def _last_matches(update: Update, message, *indexes: int) -> list[dict] | None:
@@ -1453,6 +1549,28 @@ async def _last_matches(update: Update, message, *indexes: int) -> list[dict] | 
     return matches
 
 
+async def _send_open_file(message, file, size: int, filename: str,
+                          caption: str) -> bool:
+    """
+    Buffer and upload one open file after reserving both expected in-memory
+    copies. Return False without reading when the aggregate budget is busy.
+    """
+    charge = UPLOAD_MEMORY_BUDGET.try_reserve(size)
+    if charge is None:
+        await message.reply_text(t("upload_busy"))
+        return False
+    try:
+        data = await asyncio.to_thread(file.read)
+        await _send_with_one_retry(
+            lambda: message.reply_document(
+                document=data, filename=filename, caption=caption
+            )
+        )
+        return True
+    finally:
+        UPLOAD_MEMORY_BUDGET.release(charge)
+
+
 async def _send_temp_file(message, path: str, filename: str, caption: str,
                           fail_text: str) -> None:
     """
@@ -1467,10 +1585,7 @@ async def _send_temp_file(message, path: str, filename: str, caption: str,
             await message.reply_text(_too_big_text(size))
             return
         with open(path, "rb") as f:
-            data = await asyncio.to_thread(f.read)
-        await _send_with_one_retry(
-            lambda: message.reply_document(document=data, filename=filename, caption=caption)
-        )
+            await _send_open_file(message, f, size, filename, caption)
     except Exception as e:
         logger.error("Failed to send %s as %s: %s", path, filename, e)
         await message.reply_text(fail_text)
@@ -1479,6 +1594,7 @@ async def _send_temp_file(message, path: str, filename: str, caption: str,
             os.remove(path)
 
 
+@_limit_expensive_operation
 async def pickfmt(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     message = update.effective_message
     if message is None:
@@ -1750,6 +1866,7 @@ async def compare_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     await send_long_text(message, text)
 
 
+@_limit_expensive_operation
 async def export_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """
     /export, /catalog, /dump
@@ -1826,13 +1943,10 @@ async def export_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 
             try:
                 # Read off the event loop like pickfmt does; the retry
-                # below then re-sends the same bytes.
-                data = await asyncio.to_thread(f.read)
-                await _send_with_one_retry(
-                    lambda: message.reply_document(
-                        document=data, filename=name, caption=caption
-                    )
-                )
+                # below then re-sends the same bytes. Stop this export if
+                # another upload currently owns the memory budget.
+                if not await _send_open_file(message, f, size, name, caption):
+                    break
             except Exception as e:
                 logger.error("Failed to send catalog part %s: %s", name, e)
                 await message.reply_text(t("export_part_failed", idx=idx, name=name))

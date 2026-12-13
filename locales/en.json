@@ -45,6 +45,8 @@
   "scan_proceed": "Search anyway",
   "scan_cancel": "Cancel",
   "scan_cancelled": "Search cancelled.",
+  "operation_busy": "Another book retrieval, catalog export, or full scan is already running for you, or the bot is busy. Try again shortly.",
+  "upload_busy": "Another large file is being sent. Try again shortly.",
   "no_access": "Access denied",
   "message_too_old": "The message is too old. Please search again.",
   "results_unavailable": "Search results are unavailable. Please search again.",

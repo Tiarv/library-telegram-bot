@@ -42,6 +42,11 @@ whole file on every invite, which would bring a deleted entry back. The list is
 capped at `MAX_INVITED` (1000) entries, so a flood of invites cannot make the
 file — and the cost of rewriting it — grow without bound.
 
+Book retrievals, catalog exports, and fallback full-catalog scans share two
+expensive-operation slots, with at most one such operation per user. Buffered
+uploads also share a memory budget, so a busy bot rejects another large send
+before reading the file and asks the user to retry shortly.
+
 Result lists show each edition's language and format, e.g. `[en fb2]`. When `/find`
 finds nothing and `/ask` is configured, a button offers to ask the LLM instead. A list
 longer than `max_match_display` (250) ends with a "Next" button for the following ones.
@@ -149,8 +154,8 @@ The units assume the user `library` and the paths above; for another user, repla
 `/etc/systemd/system/`. The bot's user must be able to read the library's archives
 (e.g. through the group that owns them). The catalog job may use up to 4 GB of memory,
 mostly page cache of the index it writes; the bot itself is limited to 3 GB: a send
-reads the whole book into memory, so the cap must clear the 700 MB upload limit
-with room for more than one at a time.
+reads the whole book into memory, but both expected copies are charged against a
+1536 MiB aggregate budget below the service's 2560 MiB `MemoryHigh`.
 
 ### Updating
 ```
