@@ -37,8 +37,9 @@ cannot look a user up by username, so `/invite @name` waits: whoever holds that
 username when they first write to the bot gets access, tied to their id from then on.
 Invited users and pending usernames are kept in `invited_users.json` next to
 `user_lang.json` (see below), with the id of who invited them. To take access away,
-stop the bot, delete the entry there, then start the bot: a running bot rewrites the
-whole file on every invite, which would bring a deleted entry back. The list is
+stop the bot, delete the user's entry — and any pending `@username` entry for them —
+then start the bot: a running bot rewrites the whole file on every invite, which
+would bring a deleted entry back. The list is
 capped at `MAX_INVITED` (1000) entries, so a flood of invites cannot make the
 file — and the cost of rewriting it — grow without bound.
 

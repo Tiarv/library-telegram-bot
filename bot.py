@@ -1995,6 +1995,11 @@ async def invite_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         await message.reply_text(_invite_id(int(arg), inviter))
     elif handle:
         name = handle[1].lower()
+        if name == (update.effective_user.username or "").lower():
+            # A self-invite is never a real grant, only a token to get back
+            # in after an operator deletes this user from invited_users.json.
+            await message.reply_text(t("invite_already", who="@" + handle[1]))
+            return
         if name not in INVITED_HANDLES and len(INVITED) + len(INVITED_HANDLES) >= MAX_INVITED:
             await message.reply_text(t("invite_full"))
             return
@@ -2028,7 +2033,9 @@ async def claim_invited_handle(update: Update, context: ContextTypes.DEFAULT_TYP
     inviter = INVITED_HANDLES.pop(user.username.lower(), None)
     if inviter is None:
         return
-    if user.id not in ALLOWED_USER_IDS:
+    # inviter == user.id: the holder had invited their own handle before an
+    # operator removed them. That is a re-entry token, not a grant: drop it.
+    if inviter != user.id and user.id not in ALLOWED_USER_IDS:
         INVITED[user.id] = inviter
         ALLOWED_USER_IDS.add(user.id)
     logger.info("User %s (@%s) took the invite of user %s", user.id, user.username, inviter)

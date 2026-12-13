@@ -33,7 +33,7 @@ def fake_update(text):
     return SimpleNamespace(
         effective_message=message,
         effective_chat=SimpleNamespace(id=1),
-        effective_user=SimpleNamespace(id=1),
+        effective_user=SimpleNamespace(id=1, username=None),
     )
 
 
@@ -1714,6 +1714,33 @@ class Invite(unittest.IsolatedAsyncioTestCase):
             bot.INVITED.clear()
             bot.load_invited()  # bound to the id from now on
             self.assertEqual((bot.INVITED, bot.INVITED_HANDLES), ({7: 1}, {}))
+
+    async def test_removed_user_cannot_return_via_a_self_invited_handle(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+            bot, "INVITED_PATH", os.path.join(tmp, "invited.json")
+        ), mock.patch.object(bot, "INVITED", {}), mock.patch.object(
+            bot, "INVITED_HANDLES", {}
+        ), mock.patch.object(bot, "ALLOWED_USER_IDS", {1, 9}):
+            # A member cannot plant a pending handle for their own username.
+            update = fake_update("/invite")
+            update.effective_user = SimpleNamespace(id=9, username="Removed_Guy")
+            await bot.invite_cmd(update, SimpleNamespace(args=["@removed_guy"]))
+            self.assertIn("already", update.effective_message.reply_text.await_args[0][0])
+            self.assertEqual(bot.INVITED_HANDLES, {})
+
+            # A handle planted before the fix still sits in the file when the
+            # operator deletes only the user's entry, as the README documents.
+            bot.INVITED_HANDLES["removed_guy"] = 9
+            bot.INVITED.clear()
+            bot.ALLOWED_USER_IDS.remove(9)
+            await bot.claim_invited_handle(
+                SimpleNamespace(effective_user=SimpleNamespace(id=9, username="Removed_Guy")),
+                None,
+            )
+            self.assertNotIn(9, bot.ALLOWED_USER_IDS)
+            self.assertEqual(bot.INVITED, {})
+            bot.load_invited()  # the poisoned handle is gone from the file too
+            self.assertEqual((bot.INVITED, bot.INVITED_HANDLES), ({}, {}))
 
     async def test_invite_cap_bounds_the_invitation_file(self):
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
