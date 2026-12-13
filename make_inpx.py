@@ -233,9 +233,15 @@ def build(source: str, out_inpx: str) -> dict:
             continue
         author, title, series, serno = parse_name(
             os.path.splitext(os.path.basename(path))[0])
-        records.append(SEP.join((
-            author, GENRE, title, series, serno, member, str(size),
-            str(len(records) + 1), "0", ext, date, "", folder, LANG)))
+        fields = (author, GENRE, title, series, serno, member, str(size),
+                  str(len(records) + 1), "0", ext, date, "", folder, LANG)
+        # File and archive member names are supplier data ending up in a
+        # delimiter-separated record: a \x04 or CRLF inside one could
+        # forge extra fields or whole catalog records.
+        if any(c in f for f in fields for c in (SEP, "\r", "\n")):
+            skipped["control delimiters in name"] += 1
+            continue
+        records.append(SEP.join(fields))
 
     stem = os.path.splitext(os.path.basename(out_inpx))[0]
     os.makedirs(os.path.dirname(out_inpx) or ".", exist_ok=True)

@@ -249,6 +249,29 @@ class Build(unittest.TestCase):
         self.assertEqual(books["Mort"][0]["fields"][10], "2010-12")  # UNKNOWN month
         self.assertEqual(books["Love at First Flight"][0]["author"], "Marie Force")
 
+    def test_rejects_control_delimiters_in_names(self):
+        # a supplier must not forge fields or records through a file or
+        # archive member name carrying the record's own delimiters
+        write(self.src, "2003/2003-05-19/Good - Book.txt", b"good")
+        write(self.src, "2003/2003-05-19/Evil\x04Injection - Book.txt", b"bad")
+        write(self.src, "2004/2004-01-08/Forged\r\n - Book.txt", b"bad")
+        wrap = write(self.src, "2005/2005-07-29&30&31/Wrap - Book (html).zip")
+        with zipfile.ZipFile(wrap, "w") as z:
+            z.writestr("cover.jpg", b"cover")
+            z.writestr("evil\x04book.html", b"evil")
+
+        res = make_inpx.build(self.src, self.out)
+        self.assertEqual(res["records"], 1)
+        self.assertEqual(res["skipped"]["control delimiters in name"], 3)
+
+        # the catalog that remains is structurally sound: one record,
+        # one line, the declared 14 fields
+        with zipfile.ZipFile(self.out) as z:
+            lines = [l for l in
+                     z.read("test-catalog.inp").decode("utf-8").split("\r\n") if l]
+        self.assertEqual(len(lines), 1)
+        self.assertEqual(lines[0].count(make_inpx.SEP), 13)
+
 
 if __name__ == "__main__":
     unittest.main()
