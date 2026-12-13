@@ -10,8 +10,9 @@ import llm_search
 CFG = llm_search.Config(base_url="https://llm.test/v1", api_key="k", model="m", max_steps=4)
 SOLARIS = {"author": "Лем,Станислав:", "title": "Солярис", "ext": "fb2", "lang": "ru",
            "fields": ["Лем,Станислав:", "sf:", "Солярис", "", "0"]}
-# Fake DNS: everything public except evil.test.
-ADDRESSES = {"books.test": ["93.184.216.34"], "evil.test": ["10.0.0.5"]}
+# Fake DNS: everything public except evil.test and one mixed answer set.
+ADDRESSES = {"books.test": ["93.184.216.34"], "evil.test": ["10.0.0.5"],
+             "mixed.test": ["93.184.216.34", "10.0.0.5"]}
 
 
 def call(name, args, call_id="c1"):
@@ -28,6 +29,7 @@ class FakeWorld:
         self.pages = pages or {}
         self.llm_requests = []
         self.page_requests = []
+        self.page_connections = []
 
     def handler(self, request):
         if request.url.host == "llm.test":
@@ -39,18 +41,24 @@ class FakeWorld:
                 return httpx.Response(200, json=reply)
             message, usage = reply if isinstance(reply, tuple) else (reply, None)
             return httpx.Response(200, json={"choices": [{"message": message}], "usage": usage})
-        # fetch_page pins the connection to the address DNS returned and keeps
-        # the real name in the Host header: look pages up by that name.
-        url = str(request.url.copy_with(host=request.headers["host"]))
-        self.page_requests.append(url)
-        status, headers, body = self.pages[url]
+        self.page_connections.append(request)
+        # Page requests connect to the pinned IP, while Host retains the URL's
+        # public name. Reconstruct that URL for the scripted response table.
+        page_url = f"{request.url.scheme}://{request.headers['host']}" \
+                   f"{request.url.raw_path.decode('ascii')}"
+        self.page_requests.append(page_url)
+        status, headers, body = self.pages[page_url]
         return httpx.Response(status, headers=headers, text=body)
 
     async def run(self, request="как Солярис", cfg=CFG, search=lambda q: ([SOLARIS], False), progress=None):
         async def resolve(host):
             return ADDRESSES.get(host) or await real_resolve(host)
 
-        with mock.patch.object(llm_search, "_resolve", resolve):
+        def page_client():
+            return httpx.AsyncClient(transport=httpx.MockTransport(self.handler))
+
+        with mock.patch.object(llm_search, "_resolve", resolve), \
+                mock.patch.object(llm_search, "_new_page_client", page_client):
             async with httpx.AsyncClient(transport=httpx.MockTransport(self.handler)) as client:
                 return await llm_search.run(request, cfg, client, search, progress)
 
@@ -312,54 +320,53 @@ class Ranking(unittest.TestCase):
 
 
 class FetchPage(unittest.IsolatedAsyncioTestCase):
-    async def fetch(self, url, pages=None):
+    async def fetch(self, url, pages=None, resolver=None):
         world = FakeWorld([], pages or {})
 
         async def resolve(host):
             return ADDRESSES.get(host) or await real_resolve(host)
 
-        with mock.patch.object(llm_search, "_resolve", resolve):
-            async with httpx.AsyncClient(transport=httpx.MockTransport(world.handler)) as client:
-                try:
-                    return await llm_search.fetch_page(client, url), world
-                except llm_search.PageRefused as e:
-                    return e, world
+        def page_client():
+            return httpx.AsyncClient(transport=httpx.MockTransport(world.handler))
+
+        with mock.patch.object(llm_search, "_resolve", resolver or resolve), \
+                mock.patch.object(llm_search, "_new_page_client", page_client):
+            try:
+                return await llm_search.fetch_page(url), world
+            except llm_search.PageRefused as e:
+                return e, world
 
     async def test_private_and_odd_urls_are_refused_without_a_request(self):
         for url in ("http://127.0.0.1:8080/", "http://[::1]/", "http://10.1.2.3/",
-                    "http://169.254.169.254/latest/meta-data/", "http://localhost/",
-                    "http://evil.test/", "ftp://books.test/", "file:///etc/passwd"):
+                    "http://[fe80::1]/", "http://169.254.169.254/latest/meta-data/",
+                    "http://localhost/", "http://evil.test/", "http://mixed.test/",
+                    "ftp://books.test/", "file:///etc/passwd"):
             result, world = await self.fetch(url)
             self.assertIsInstance(result, llm_search.PageRefused, url)
             self.assertEqual(world.page_requests, [], url)
+
+    async def test_connection_uses_the_single_validated_dns_answer(self):
+        answers = iter((["93.184.216.34"], ["10.0.0.5"]))
+        resolutions = []
+
+        async def rebind(host):
+            resolutions.append(host)
+            return next(answers)
+
+        pages = {"https://books.test/free": (200, {"content-type": "text/plain"}, "free")}
+        result, world = await self.fetch("https://books.test/free", pages, rebind)
+        request = world.page_connections[0]
+        self.assertEqual(result, ("https://books.test/free", "free"))
+        self.assertEqual(resolutions, ["books.test"])  # no connection-time DNS lookup
+        self.assertEqual(request.url.host, "93.184.216.34")
+        self.assertEqual(request.headers["host"], "books.test")
+        self.assertEqual(request.extensions["sni_hostname"], b"books.test")
 
     async def test_redirect_into_a_private_network_is_refused(self):
         pages = {"https://books.test/r": (302, {"location": "http://evil.test/admin"}, "")}
         result, world = await self.fetch("https://books.test/r", pages)
         self.assertIsInstance(result, llm_search.PageRefused)
         self.assertEqual(world.page_requests, ["https://books.test/r"])
-
-    async def test_the_connection_is_pinned_to_the_checked_address(self):
-        # DNS rebinding: the name must not be resolved a second time for the
-        # connection, or that answer could point into a private network.
-        seen, requests = [], []
-
-        async def resolve(host):
-            seen.append(host)
-            return ["93.184.216.34"]
-
-        def handler(request):
-            requests.append(request)
-            return httpx.Response(200, headers={"content-type": "text/plain"}, text="ok")
-
-        with mock.patch.object(llm_search, "_resolve", resolve):
-            async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-                final_url, text = await llm_search.fetch_page(client, "https://books.test/r")
-        self.assertEqual(seen, ["books.test"])  # resolved once, never again for the socket
-        self.assertEqual(str(requests[0].url), "https://93.184.216.34/r")
-        self.assertEqual(requests[0].headers["host"], "books.test")  # origin preserved
-        self.assertEqual(requests[0].extensions.get("sni_hostname"), "books.test")
-        self.assertEqual((final_url, text), ("https://books.test/r", "ok"))
 
     async def test_binary_content_is_refused(self):
         pages = {"https://books.test/b.pdf": (200, {"content-type": "application/pdf"}, "%PDF")}
