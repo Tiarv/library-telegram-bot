@@ -39,8 +39,11 @@ class FakeWorld:
                 return httpx.Response(200, json=reply)
             message, usage = reply if isinstance(reply, tuple) else (reply, None)
             return httpx.Response(200, json={"choices": [{"message": message}], "usage": usage})
-        self.page_requests.append(str(request.url))
-        status, headers, body = self.pages[str(request.url)]
+        # fetch_page pins the connection to the address DNS returned and keeps
+        # the real name in the Host header: look pages up by that name.
+        url = str(request.url.copy_with(host=request.headers["host"]))
+        self.page_requests.append(url)
+        status, headers, body = self.pages[url]
         return httpx.Response(status, headers=headers, text=body)
 
     async def run(self, request="как Солярис", cfg=CFG, search=lambda q: ([SOLARIS], False), progress=None):
@@ -335,6 +338,28 @@ class FetchPage(unittest.IsolatedAsyncioTestCase):
         result, world = await self.fetch("https://books.test/r", pages)
         self.assertIsInstance(result, llm_search.PageRefused)
         self.assertEqual(world.page_requests, ["https://books.test/r"])
+
+    async def test_the_connection_is_pinned_to_the_checked_address(self):
+        # DNS rebinding: the name must not be resolved a second time for the
+        # connection, or that answer could point into a private network.
+        seen, requests = [], []
+
+        async def resolve(host):
+            seen.append(host)
+            return ["93.184.216.34"]
+
+        def handler(request):
+            requests.append(request)
+            return httpx.Response(200, headers={"content-type": "text/plain"}, text="ok")
+
+        with mock.patch.object(llm_search, "_resolve", resolve):
+            async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+                final_url, text = await llm_search.fetch_page(client, "https://books.test/r")
+        self.assertEqual(seen, ["books.test"])  # resolved once, never again for the socket
+        self.assertEqual(str(requests[0].url), "https://93.184.216.34/r")
+        self.assertEqual(requests[0].headers["host"], "books.test")  # origin preserved
+        self.assertEqual(requests[0].extensions.get("sni_hostname"), "books.test")
+        self.assertEqual((final_url, text), ("https://books.test/r", "ok"))
 
     async def test_binary_content_is_refused(self):
         pages = {"https://books.test/b.pdf": (200, {"content-type": "application/pdf"}, "%PDF")}

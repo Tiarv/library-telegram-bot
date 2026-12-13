@@ -22,7 +22,7 @@ import socket
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
 from typing import Awaitable, Callable, NamedTuple
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import urljoin, urlsplit, urlunsplit
 
 import httpx
 
@@ -225,9 +225,11 @@ async def _resolve(host: str) -> list[str]:
     return [info[4][0] for info in infos]
 
 
-async def _check_public(url: str) -> None:
+async def _check_public(url: str) -> str:
     """Refuse anything but http(s) to public addresses: the bot's server has
-    local services (and a cloud metadata address) the model must not reach."""
+    local services (and a cloud metadata address) the model must not reach.
+    Returns the address to connect to, so a DNS server that answers
+    differently on a second lookup (rebinding) gets nowhere."""
     parts = urlsplit(url)
     if parts.scheme not in ("http", "https") or not parts.hostname:
         raise PageRefused("only http and https URLs")
@@ -235,12 +237,10 @@ async def _check_public(url: str) -> None:
         addresses = await _resolve(parts.hostname)
     except OSError:
         raise PageRefused("host not found") from None
-    # shortcut: the host is resolved again for the request itself, so a DNS
-    # server that answers differently the second time (rebinding) gets past
-    # this; pin the checked address in the connection if that ever matters.
     for address in addresses:
         if not ipaddress.ip_address(address.split("%")[0]).is_global:
             raise PageRefused("not a public address")
+    return addresses[0].split("%")[0]
 
 
 class _TextExtractor(HTMLParser):
@@ -277,9 +277,19 @@ def html_to_text(markup: str) -> str:
 async def fetch_page(client: httpx.AsyncClient, url: str) -> tuple[str, str]:
     """Return (final_url, text). Raises PageRefused or httpx errors."""
     for _ in range(PAGE_MAX_REDIRECTS + 1):
-        await _check_public(url)  # every hop: a redirect may point inward
+        address = await _check_public(url)  # every hop: a redirect may point inward
+        parts = urlsplit(url)
+        # Connect to the checked address, never the name again: the Host
+        # header and the TLS server name keep the origin, the connection
+        # itself is pinned so a rebound name cannot point it inward.
+        port = f":{parts.port}" if parts.port else ""
+        request_url = urlunsplit(
+            (parts.scheme, (f"[{address}]" if ":" in address else address) + port,
+             parts.path, parts.query, ""))
+        host = f"[{parts.hostname}]" if ":" in parts.hostname else parts.hostname
         async with client.stream(
-            "GET", url, timeout=PAGE_TIMEOUT_SECONDS, follow_redirects=False
+            "GET", request_url, timeout=PAGE_TIMEOUT_SECONDS, follow_redirects=False,
+            headers={"Host": host + port}, extensions={"sni_hostname": parts.hostname},
         ) as response:
             if response.is_redirect:
                 url = urljoin(url, response.headers.get("location", ""))
