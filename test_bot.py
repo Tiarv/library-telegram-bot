@@ -1571,7 +1571,8 @@ class Invite(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
             bot, "INVITED_PATH", os.path.join(tmp, "state", "invited.json")
         ), mock.patch.object(bot, "INVITED", {}), mock.patch.object(bot, "ALLOWED_USER_IDS", {1}):
-            for args in ([], ["abc"], ["0"], ["-5"], ["²"], ["5", "6"]):
+            for args in ([], ["abc"], ["0"], ["-5"], ["²"], ["5", "6"],
+                         ["9" * 20], ["1" * 4500]):  # not a Telegram id
                 update = fake_update("/invite")
                 await bot.invite_cmd(update, SimpleNamespace(args=args))
                 self.assertIn("/invite", update.effective_message.reply_text.await_args[0][0], args)
@@ -1622,6 +1623,34 @@ class Invite(unittest.IsolatedAsyncioTestCase):
             bot.INVITED.clear()
             bot.load_invited()  # bound to the id from now on
             self.assertEqual((bot.INVITED, bot.INVITED_HANDLES), ({7: 1}, {}))
+
+    async def test_invite_cap_bounds_the_invitation_file(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+            bot, "INVITED_PATH", os.path.join(tmp, "invited.json")
+        ), mock.patch.object(bot, "INVITED", {}), mock.patch.object(
+            bot, "INVITED_HANDLES", {}
+        ), mock.patch.object(bot, "ALLOWED_USER_IDS", {1}), mock.patch.object(bot, "MAX_INVITED", 1):
+            await bot.invite_cmd(fake_update("/invite 5"), SimpleNamespace(args=["5"]))
+            self.assertIn(5, bot.ALLOWED_USER_IDS)
+
+            update = fake_update("/invite 6")
+            await bot.invite_cmd(update, SimpleNamespace(args=["6"]))
+            self.assertNotIn(6, bot.ALLOWED_USER_IDS)
+            self.assertIn("full", update.effective_message.reply_text.await_args[0][0])
+
+            update = fake_update("/invite")
+            await bot.invite_cmd(update, SimpleNamespace(args=["@some_reader"]))
+            self.assertEqual(bot.INVITED_HANDLES, {})
+            self.assertIn("full", update.effective_message.reply_text.await_args[0][0])
+
+            # An existing entry still gets its "already" answer, not "full".
+            update = fake_update("/invite 5")
+            await bot.invite_cmd(update, SimpleNamespace(args=["5"]))
+            self.assertIn("already", update.effective_message.reply_text.await_args[0][0])
+
+            bot.INVITED.clear()
+            bot.load_invited()  # the refused invite was never saved
+            self.assertEqual(bot.INVITED, {5: 1})
 
     async def test_picked_contacts_get_access(self):
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(

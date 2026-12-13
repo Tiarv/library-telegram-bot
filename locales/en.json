@@ -117,6 +117,7 @@
 
   "error_generic": "Something went wrong. Try again.",
   "invite_usage": "Who should get access?\n/invite – pick a contact with the button below\n/invite <user id> – by numeric Telegram id\n/invite @username – access starts when they first write to the bot",
+  "invite_full": "The invite list is full. Ask the administrator to grant access in the bot's config.",
   "invite_already": "User {who} already has access.",
   "invite_done": "User {who} now has access. They can send /start to the bot.",
   "invite_handle_done": "Invited {handle}: whoever holds this username gets access the first time they write to the bot (e.g. /start).",

@@ -68,6 +68,12 @@ TELEGRAM_BASE_FILE_URL: str = ""
 INVITED_PATH = os.path.join(os.path.dirname(i18n.USER_LANG_PATH), "invited_users.json")
 INVITED: dict[int, int] = {}
 INVITED_HANDLES: dict[str, int] = {}
+# The invitation file is rewritten and fsynced whole on every invite, so its
+# entry count is capped: a flood of fake invites must not make every save
+# slower or fill the state filesystem. Prune the file to make room.
+MAX_INVITED = 1000
+# Telegram user ids are positive int64s; a longer number is not a real account.
+MAX_USER_ID = 2**63 - 1
 # Telegram usernames: 5-32 letters, digits and underscores, starting with a letter.
 USERNAME_RE = re.compile(r"@?([A-Za-z][A-Za-z0-9_]{4,31})")
 # Set in post_init before the first update is handled: a bot always has
@@ -1853,6 +1859,8 @@ def _invite_id(user_id: int, inviter: int) -> str:
     """Let user_id in; returns the reply for the inviter."""
     if user_id in ALLOWED_USER_IDS:
         return t("invite_already", who=user_id)
+    if len(INVITED) + len(INVITED_HANDLES) >= MAX_INVITED:
+        return t("invite_full")
     # Saved before access is granted: an invite that would not survive a
     # restart fails here (OSError -> error_handler) instead of silently.
     _save_invited({**INVITED, user_id: inviter}, INVITED_HANDLES)
@@ -1869,10 +1877,13 @@ async def invite_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     inviter = update.effective_user.id
     arg = context.args[0] if len(context.args or []) == 1 else ""
     handle = USERNAME_RE.fullmatch(arg)
-    if arg.isascii() and arg.isdigit() and int(arg) > 0:
+    if arg.isascii() and arg.isdigit() and len(arg) <= 19 and 0 < int(arg) <= MAX_USER_ID:
         await message.reply_text(_invite_id(int(arg), inviter))
     elif handle:
         name = handle[1].lower()
+        if name not in INVITED_HANDLES and len(INVITED) + len(INVITED_HANDLES) >= MAX_INVITED:
+            await message.reply_text(t("invite_full"))
+            return
         _save_invited(INVITED, {**INVITED_HANDLES, name: INVITED_HANDLES.get(name, inviter)})
         INVITED_HANDLES.setdefault(name, inviter)
         logger.info("User %s invited @%s", inviter, name)

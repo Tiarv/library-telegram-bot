@@ -38,7 +38,9 @@ username when they first write to the bot gets access, tied to their id from the
 Invited users and pending usernames are kept in `invited_users.json` next to
 `user_lang.json` (see below), with the id of who invited them. To take access away,
 stop the bot, delete the entry there, then start the bot: a running bot rewrites the
-whole file on every invite, which would bring a deleted entry back.
+whole file on every invite, which would bring a deleted entry back. The list is
+capped at `MAX_INVITED` (1000) entries, so a flood of invites cannot make the
+file — and the cost of rewriting it — grow without bound.
 
 Result lists show each edition's language and format, e.g. `[en fb2]`. When `/find`
 finds nothing and `/ask` is configured, a button offers to ask the LLM instead. A list
