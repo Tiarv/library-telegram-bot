@@ -333,6 +333,30 @@ class LooseContainer(unittest.TestCase):
                     with self.assertRaises(KeyError):
                         cf.getinfo(name)
 
+    def test_nonbook_files_of_the_directory_are_not_books(self):
+        # The report's exfiltration: a record points its FOLDER at a
+        # mixed-use directory (the bot's own repo, say) and FILE/EXT at a
+        # file of it that is not a book. Neither the index (namelist)
+        # nor /get (_resolve) may treat it as one, whatever EXT claims.
+        conf = os.path.join(self.root, "bot.conf")
+        with open(conf, "wb") as f:
+            f.write(b"token = 1:secrets")
+        key = os.path.join(self.root, "2003", "2003-05-19", "id_rsa")
+        with open(key, "wb") as f:
+            f.write(b"private key")
+        with ic.open_container(self.root) as cf:
+            names = cf.namelist()
+            self.assertNotIn("bot.conf", names)
+            # an extension-less file is not listed under a claimed EXT
+            # either: only its "(fmt)" tag could name the format
+            self.assertNotIn("2003/2003-05-19/id_rsa.fb2", names)
+            for name in ("bot.conf",
+                         "2003/2003-05-19/id_rsa.fb2",   # untagged file
+                         "2003/2003-05-19/Bare (html).epub"):  # tag != EXT
+                with self.subTest(name=name):
+                    with self.assertRaises(KeyError):
+                        cf.read(name)
+
     def test_symlinks_leaving_the_tree_are_refused(self):
         # The tree is third-party data like the INPX itself: a symlinked
         # member must not serve a file from outside the library.

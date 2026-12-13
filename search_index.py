@@ -41,8 +41,10 @@ logger = logging.getLogger(__name__)
 # its book file on disk, 7: loose containers list extension-less files
 # under each possible EXT, so those records index too, 8: unrar runs in a
 # UTF-8 locale, so members with non-ASCII names index too, 9: the catalogs
-# are read once per build: rec gained tkey/fkey for the cleanup DELETEs).
-INDEX_VERSION = 9
+# are read once per build: rec gained tkey/fkey for the cleanup DELETEs,
+# 10: a loose container lists only book files, so a record can no longer
+# index an ordinary file of a mixed-use directory).
+INDEX_VERSION = 10
 # The trigram tokenizer cannot look up shorter strings.
 MIN_INDEXED_LEN = 3
 _TMP_PREFIX, _TMP_SUFFIX = ".search-", ".db.tmp"

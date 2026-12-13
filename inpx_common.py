@@ -20,6 +20,7 @@ import io
 import json
 import logging
 import os
+import re
 import struct
 import subprocess
 import tempfile
@@ -40,6 +41,13 @@ BOOK_EXTS = ("epub", "pdf", "mobi", "azw", "azw3", "lit", "html", "htm",
              "doc", "docx", "rtf", "fb2", "txt", "pdb", "prc", "lrf",
              "mht", "chm", "djvu", "odt", "rb", "imp", "tpz", "xhtml",
              "cbr")
+
+# A loose-files catalog (make_inpx) keeps the format of an extension-less
+# book in a trailing "(fmt)" tag of its file name; the record's EXT field
+# repeats that tag. The tag, not the record, decides whether such a file
+# is a book: a record must not claim an arbitrary extension-less file
+# (id_rsa, .env) of a mixed-use directory as one.
+_EXT_TAG_RE = re.compile(r"\((%s)\)$" % "|".join(BOOK_EXTS), re.IGNORECASE)
 
 # Inner files that are INPX archive metadata, never book records.
 INPX_METADATA_BASENAMES = {"structure.info", "collection.info", "version.info"}
@@ -615,18 +623,30 @@ class LooseContainer:
         """("file", path) / ("wrap", (wrapper, inner)) / (None, None).
         A name whose final extension has no file on disk is retried
         without it: a loose-files catalog keeps the extension in its EXT
-        field, not in FILE (files without any extension)."""
-        direct = self._direct(name)
-        if direct:
-            return "file", direct
+        field, not in FILE (files without any extension).
+
+        An ordinary file is served only under a book extension, and an
+        extension-less one only when its "(fmt)" tag names the extension
+        the record claims: the directory can be a mixed-use one (the
+        bot's own /home/library holds bot.conf beside the catalogs), and
+        a record must not serve a file that is not library data. Members
+        of a rar/zip wrapper are the archive's own contents, like any
+        zip container's, and pass as they are."""
+        stem, ext = os.path.splitext(name)
+        ext = ext.lstrip(".").lower()
+        if ext in BOOK_EXTS:
+            direct = self._direct(name)
+            if direct:
+                return "file", direct
         wrap = self._wrapper_of(name)
         if wrap:
             return "wrap", wrap
-        stem, ext = os.path.splitext(name)
         if ext:
-            direct = self._direct(stem)
-            if direct:
-                return "file", direct
+            m = _EXT_TAG_RE.search(stem)
+            if m and m.group(1).lower() == ext:
+                direct = self._direct(stem)
+                if direct:
+                    return "file", direct
         return None, None
 
     def wrapper_members(self) -> dict[str, list[str]]:
@@ -662,8 +682,13 @@ class LooseContainer:
         return self._wrappers
 
     def namelist(self) -> list[str]:
-        """Every file of the directory and, inside each rar/zip wrapper,
-        every member of it (named "<wrapper>/<inner path>")."""
+        """Every book file of the directory and, inside each rar/zip
+        wrapper, every member of it (named "<wrapper>/<inner path>").
+        Only what /get could serve is listed: a file of the (possibly
+        mixed-use) directory that is not a book must not be indexed as
+        one. An extension-less book carries its format in a trailing
+        "(fmt)" tag and is listed under that extension, the way
+        _resolve() finds it on /get."""
         if self._names is None:
             wrappers = self.wrapper_members()
             names: list[str] = []
@@ -672,15 +697,18 @@ class LooseContainer:
                 for fn in sorted(fns):
                     path = os.path.join(dp, fn)
                     rel = os.path.relpath(path, self.root).replace(os.sep, "/")
-                    names.append(rel)
                     inners = wrappers.get(rel)
                     if inners is not None:
                         names += [f"{rel}/{n}" for n in inners]
-                    # A record can name the format of a file without any
-                    # extension in its EXT field; list the file under each
-                    # possible one, the way _resolve() finds it on /get.
-                    elif not os.path.splitext(fn)[1] and not fn.startswith("."):
-                        names += [f"{rel}.{e}" for e in BOOK_EXTS]
+                        continue
+                    stem, ext = os.path.splitext(fn)
+                    ext = ext.lstrip(".").lower()
+                    if ext in BOOK_EXTS:
+                        names.append(rel)
+                    elif not ext and not fn.startswith("."):
+                        m = _EXT_TAG_RE.search(stem)
+                        if m:
+                            names.append(f"{rel}.{m.group(1).lower()}")
             self._names = names
         return self._names
 
