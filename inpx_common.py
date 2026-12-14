@@ -246,7 +246,8 @@ def parse_inpx_record(
       3: title
       6: filename (no ext)
       8: library id
-      10: extension
+      10: extension (a book extension, see BOOK_EXTS; anything else is
+          not a book of this library and the record is refused)
 
     The container zip is the FOLDER field at `folder_index` (see
     catalog_layout). When there is no such field or it is empty, the
@@ -292,6 +293,14 @@ def parse_inpx_record(
 
     ext_clean = ext.lstrip(".")
     if not ext_clean:
+        return None
+    # The EXT field is the record's claim of what its file is, and the
+    # matched container member always carries exactly it (by full or
+    # basename). A claim outside BOOK_EXTS names no book of this library:
+    # no container resolution, listing or extraction may serve it. A
+    # mixed-use parent can hold the operator's own archives, and their
+    # members (bot.conf inside a backup zip) are not library data.
+    if ext_clean.lower() not in BOOK_EXTS:
         return None
 
     lower_fname = filename.lower()

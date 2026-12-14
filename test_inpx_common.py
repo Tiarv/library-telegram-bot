@@ -109,6 +109,19 @@ class Records(unittest.TestCase):
         )
         self.assertEqual(rec["inner_book_name"], "book.FB2")
 
+    def test_non_book_extension_is_refused(self):
+        # The EXT field is the record's claim of what its file is; outside
+        # BOOK_EXTS it names no book of this library, whatever file or
+        # container the record points at (bot.conf, a member of the
+        # operator's own zip in the parent, ...). Case does not matter.
+        self.assertIsNone(ic.parse_inpx_record(
+            RECORD.replace("\x04fb2\x04", "\x04conf\x04"), folder_index=12))
+        self.assertIsNone(ic.parse_inpx_record(
+            RECORD.replace("\x04fb2\x04", "\x04.EXE\x04"), folder_index=12))
+        rec = ic.parse_inpx_record(
+            RECORD.replace("\x04fb2\x04", "\x04FB2\x04"), folder_index=12)
+        self.assertEqual((rec["ext"], rec["inner_book_name"]), ("FB2", "100.FB2"))
+
     def test_deleted_flag(self):
         deleted = RECORD.replace("\x040\x04fb2", "\x041\x04fb2")
         self.assertFalse(ic.is_deleted_record(RECORD, 8))

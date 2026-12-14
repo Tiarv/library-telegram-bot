@@ -931,7 +931,8 @@ class Exfiltration(unittest.TestCase):
                 f.write(self.secret)
 
     def match_of(self, folder, fname, ext):
-        """The record the search would hand /get, parsed like one."""
+        """The record the search would hand /get, parsed like one, or None
+        when the record is refused at parse (a non-book EXT)."""
         inpx = os.path.join(self.lib, "evil.inpx")
         with zipfile.ZipFile(inpx, "w") as zf:
             zf.writestr(
@@ -947,20 +948,37 @@ class Exfiltration(unittest.TestCase):
             rec = inpx_common.parse_inpx_record(line, folder_index, inner)
             if rec:
                 return {**rec, "inpx_path": inpx, "index_inner_name": inner}
-        self.fail("record did not parse")
+        return None
 
     def test_an_ordinary_file_is_never_the_book_nor_the_container(self):
-        # The container: a directory of the parent, the catalog directory
-        # itself, or the ordinary file itself.
+        # A non-book EXT does not name a book at all: the record is
+        # refused at parse, before any container is even resolved.
+        for folder in ("mixed", "lib", "mixed/bot.conf", "backup.zip"):
+            with self.subTest(folder=folder):
+                self.assertIsNone(self.match_of(folder, "bot", "conf"))
+        # A book extension the record claims for a non-book file parses,
+        # but no container shape makes it extractable.
         for folder in ("mixed", "lib", "mixed/bot.conf"):
             with self.subTest(folder=folder):
-                match = self.match_of(folder, "bot.conf", "conf")
+                match = self.match_of(folder, "bot.conf", "fb2")
                 self.assertEqual(bot.extract_book_for_match(match), (None, None))
-        # A book extension the record claims for the file changes nothing.
-        self.assertEqual(
-            bot.extract_book_for_match(self.match_of("mixed", "bot.conf", "fb2")),
-            (None, None),
-        )
+
+    def test_a_zip_of_the_parent_holding_bot_conf_is_not_a_container(self):
+        # The favorable layout of the report: the operator's own archive
+        # in the parent, with bot.conf inside it. Whatever member name the
+        # record claims, the member is not a book of this library.
+        with zipfile.ZipFile(os.path.join(self.parent, "backup.zip"), "w") as zf:
+            zf.writestr("bot.conf", self.secret.decode())
+            zf.writestr("sub/keep.conf", self.secret.decode())
+        # non-book EXT: refused at parse
+        self.assertIsNone(self.match_of("backup.zip", "bot", "conf"))
+        self.assertIsNone(self.match_of("backup.zip", "sub/keep", "conf"))
+        # book EXT claimed for the member: parses, but the member the
+        # record would have to match does not carry it
+        for fname in ("bot.conf", "sub/keep.conf"):
+            with self.subTest(fname=fname):
+                match = self.match_of("backup.zip", fname, "fb2")
+                self.assertEqual(bot.extract_book_for_match(match), (None, None))
 
     def test_a_book_of_a_container_in_the_parent_still_extracts(self):
         with zipfile.ZipFile(os.path.join(self.parent, "arch.zip"), "w") as zf:
