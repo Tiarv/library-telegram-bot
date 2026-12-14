@@ -185,6 +185,43 @@ class Generator(unittest.TestCase):
             titles.append([row[2] for row in rows[1:]])
         self.assertEqual(titles, [["One"], ["Two"]])
 
+    def test_a_catalog_needing_too_many_parts_fails_the_run(self):
+        # The parts cap bounds the cache a hostile catalog can fill.
+        self.write_inpx("a.inp", record("One") + record("Two"))
+        with mock.patch.object(gc, "ROWS_PER_PART", 1), \
+                mock.patch.object(gc, "MAX_CATALOG_PARTS", 1):
+            with self.assertRaises(gc.inpx_common.InpxLimitError):
+                gc.main()
+        self.assertEqual(os.listdir(self.cache), [])  # nothing left behind
+
+    def test_a_record_with_too_many_fields_fails_the_run(self):
+        # Every extra field would become a CSV column every row is padded to.
+        self.write_inpx("a.inp", "\x04".join(["x"] * 65) + "\r\n")
+        with self.assertRaises(gc.inpx_common.InpxLimitError):
+            gc.main()
+        self.assertEqual(os.listdir(self.cache), [])
+
+    def test_index_over_the_record_cap_keeps_the_previous_index(self):
+        self.write_inpx("a.inp", record("Solaris") + record("Eden"))
+        add_book_files(self.inpx)
+        gc.main()
+        self.assertEqual(self.indexed_titles(), ["Solaris", "Eden"])
+
+        self.write_inpx("b.inp", record("Fiasco"), mode="a")
+        add_book_files(self.inpx)
+        with mock.patch.object(gc.search_index, "MAX_INDEX_RECORDS", 2):
+            with self.assertRaises(gc.inpx_common.InpxLimitError):
+                gc.main()
+        # The old index still answers (without the new record).
+        self.assertEqual(self.indexed_titles(), ["Solaris", "Eden"])
+
+    def test_index_over_the_container_cap_is_not_written(self):
+        self.write_inpx("a.inp", record("Solaris"))
+        with mock.patch.object(gc.search_index, "MAX_INDEX_CONTAINERS", 0):
+            with self.assertRaises(gc.inpx_common.InpxLimitError):
+                gc.main()
+        self.assertFalse(os.path.exists(gc.SEARCH_INDEX_PATH))
+
     def test_libraries_with_different_layouts_keep_their_columns(self):
         other = os.path.join(os.path.dirname(self.inpx), "other.inpx")
         with open(os.path.join(os.path.dirname(self.inpx), "bot.conf"), "w") as f:

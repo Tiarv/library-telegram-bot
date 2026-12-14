@@ -31,6 +31,9 @@ RestrictAddressFamilies=AF_UNIX AF_INET
 # The process itself stays under 100 MB, but the cgroup also counts the page
 # cache of the files it writes (the 1.1 GB search index): at 768M the kernel
 # throttled the build from 3.5 to 6 minutes. The cache is reclaimable.
+# Hostile catalogs are bounded by the parsing caps in inpx_common (the
+# generator then fails cleanly, keeping the previous output); this cgroup
+# is only the backstop.
 MemoryHigh=3G
 MemoryMax=4G
 

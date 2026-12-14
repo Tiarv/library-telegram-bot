@@ -95,6 +95,26 @@ DEFAULT_FOLDER_INDEX = None
 # LANG is field 12 in the plain MyHomeLib default layout.
 DEFAULT_LANG_INDEX = 11
 
+# --- parsing limits: an INPX is third-party data ---
+# A catalog is decompressed and parsed only within these bounds. Real
+# catalogs run to ~2M records and under 1 GB decompressed (see README);
+# the caps sit far above that, so a legitimate catalog never trips them,
+# while a small hostile one cannot force unbounded allocation, CPU or
+# generated output. Crossing a cap raises InpxLimitError, which callers
+# treat like any failed read: the bot marks that catalog failed and
+# serves the others, the generator and the index build keep the previous
+# output. The cgroup limits of the shipped services remain as backstop.
+MAX_INPX_MEMBERS = 100_000                 # index files in one INPX
+MAX_INPX_RECORDS = 5_000_000               # non-blank lines in one INPX
+MAX_INPX_UNCOMPRESSED_BYTES = 4 * 1024**3  # decompressed index bytes in one INPX
+MAX_INPX_LINE_BYTES = 256 * 1024           # one record line
+MAX_STRUCTURE_INFO_BYTES = 1024**2         # structure.info, decompressed
+MAX_STRUCTURE_INFO_FIELDS = 64             # columns one structure.info may declare
+
+
+class InpxLimitError(Exception):
+    """An INPX crossed a parsing limit (MAX_INPX_*); its data is untrusted."""
+
 
 class ExtractTooLargeError(Exception):
     """Raised when a container member exceeds MAX_EXTRACT_BYTES."""
@@ -125,16 +145,56 @@ def iter_inpx_lines(inpx_path: str):
     Yield (inner_name, line) for every non-blank line of every index file
     inside an INPX, decoded; archive metadata files are skipped.
     Errors propagate: every caller must know when a catalog was cut short.
+
+    Parsing is capped (see the MAX_INPX_* limits): a hostile catalog fails
+    with InpxLimitError instead of forcing unbounded decompression, memory
+    or record counts. The members' declared sizes are checked before the
+    first byte is decompressed, and the bytes actually read are counted
+    too: zipfile stops a member at its declared size, but the limits must
+    not depend on that.
     """
     with zipfile.ZipFile(inpx_path, "r") as zf:
-        for inner_name in zf.namelist():
-            if os.path.basename(inner_name) in INPX_METADATA_BASENAMES:
-                continue
-            with zf.open(inner_name, "r") as f:
-                for raw_line in f:
+        members = [
+            zi for zi in zf.infolist()
+            if not zi.is_dir()
+            and os.path.basename(zi.filename) not in INPX_METADATA_BASENAMES
+        ]
+        if len(members) > MAX_INPX_MEMBERS:
+            raise InpxLimitError(
+                f"{inpx_path}: {len(members)} index files "
+                f"(max {MAX_INPX_MEMBERS})"
+            )
+        declared = sum(zi.file_size for zi in members)
+        if declared > MAX_INPX_UNCOMPRESSED_BYTES:
+            raise InpxLimitError(
+                f"{inpx_path}: index files declare {declared} bytes "
+                f"(max {MAX_INPX_UNCOMPRESSED_BYTES})"
+            )
+        total = 0
+        records = 0
+        for zi in members:
+            with zf.open(zi.filename, "r") as f:
+                while True:
+                    # readline with a bound, or a member that is one huge
+                    # line without a newline would be read whole.
+                    raw_line = f.readline(MAX_INPX_LINE_BYTES + 1)
+                    if not raw_line:
+                        break
+                    if len(raw_line) > MAX_INPX_LINE_BYTES:
+                        raise InpxLimitError(
+                            f"{inpx_path}: a line of {zi.filename} exceeds "
+                            f"{MAX_INPX_LINE_BYTES} bytes"
+                        )
+                    total += len(raw_line)
+                    records += 1
+                    if total > MAX_INPX_UNCOMPRESSED_BYTES or records > MAX_INPX_RECORDS:
+                        raise InpxLimitError(
+                            f"{inpx_path}: crossed a parsing limit after "
+                            f"{total} bytes / {records} lines"
+                        )
                     line = decode_inpx_bytes(raw_line)
                     if line.strip():
-                        yield inner_name, line
+                        yield zi.filename, line
 
 
 def split_record(line: str) -> list[str] | None:
@@ -360,9 +420,19 @@ def read_inpx_field_names(inpx_path: str) -> list[str] | None:
             struct_name = _find_structure_info_name(zf.namelist())
             if not struct_name:
                 return None
-            raw = zf.read(struct_name)
+            # Capped read, not zf.read: structure.info is third-party data
+            # too, and a hostile one must not be decompressed whole.
+            with zf.open(struct_name, "r") as f:
+                raw = f.read(MAX_STRUCTURE_INFO_BYTES + 1)
     except Exception as e:
         logger.warning("Failed to read structure.info from %s: %s", inpx_path, e)
+        return None
+
+    if len(raw) > MAX_STRUCTURE_INFO_BYTES:
+        logger.warning(
+            "structure.info in %s is larger than %d bytes; field names ignored",
+            inpx_path, MAX_STRUCTURE_INFO_BYTES,
+        )
         return None
 
     text = decode_inpx_bytes(raw)
@@ -387,7 +457,15 @@ def read_inpx_field_names(inpx_path: str) -> list[str] | None:
         return None
 
     # Positional names, empty positions preserved as "".
-    return [p.strip() for p in header_line.split(";")]
+    names = [p.strip() for p in header_line.split(";")]
+    if len(names) > MAX_STRUCTURE_INFO_FIELDS:
+        logger.warning(
+            "structure.info in %s declares %d fields (max %d); "
+            "field names ignored",
+            inpx_path, len(names), MAX_STRUCTURE_INFO_FIELDS,
+        )
+        return None
+    return names
 
 
 # --- deleted-record handling ---

@@ -35,6 +35,9 @@ ROWS_PER_PART = 800_000
 # upload documents larger than 50 MB; book metadata deflates at least 2x,
 # so 80 MB uncompressed keeps parts safely below that limit.
 MAX_PART_UNCOMPRESSED_BYTES = 80 * 1024 * 1024
+# Hard cap on parts per run (a record count far beyond any real catalog,
+# and with it the cache a hostile catalog can fill: 32 x 80 MB).
+MAX_CATALOG_PARTS = 32
 
 # --- Logging setup ---
 logging.basicConfig(
@@ -158,6 +161,14 @@ def inpx_columns_and_undeleted(
                 max_fields = len(parts)
             if not inpx_common.is_deleted_record(line, del_index) and len(parts) > 2:
                 undeleted.add(inpx_common.title_key(parts[0], parts[2]))
+        # A record with more fields than any layout has is not metadata
+        # but an attack on the export: every extra field becomes a CSV
+        # column that every row of every catalog is padded to.
+        if max_fields > inpx_common.MAX_STRUCTURE_INFO_FIELDS:
+            raise inpx_common.InpxLimitError(
+                f"{inpx_path}: a record has {max_fields} fields "
+                f"(max {inpx_common.MAX_STRUCTURE_INFO_FIELDS})"
+            )
         columns[inpx_path] = [
             inpx_common.sanitize_csv_cell(
                 (names[i].strip().upper() if i < len(names) else "") or f"Field{i + 1}"
@@ -257,6 +268,11 @@ def generate_catalog_parts(
     total_records = 0
     while row is not None:
         index = len(part_paths) + 1
+        if index > MAX_CATALOG_PARTS:
+            raise inpx_common.InpxLimitError(
+                f"catalog needs more than {MAX_CATALOG_PARTS} parts "
+                f"({MAX_PART_UNCOMPRESSED_BYTES} bytes each)"
+            )
         fd, tmp_zip_path = tempfile.mkstemp(
             prefix=f".catalog-part{index:02d}.", suffix=".zip.tmp", dir=CACHE_DIR
         )

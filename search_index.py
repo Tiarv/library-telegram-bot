@@ -49,6 +49,13 @@ INDEX_VERSION = 10
 MIN_INDEXED_LEN = 3
 _TMP_PREFIX, _TMP_SUFFIX = ".search-", ".db.tmp"
 _BATCH = 50_000
+# Caps on what one build indexes: the INPX files are third-party data,
+# and without these a catalog naming endless fresh containers, or holding
+# endless on-disk records, would grow the index (and the journal) without
+# bound. Real libraries sit far below (see README: ~2M records); crossing
+# a cap fails the build and keeps the previous index.
+MAX_INDEX_RECORDS = 10_000_000
+MAX_INDEX_CONTAINERS = 100_000
 
 
 def _state(sigs: list[dict]) -> dict:
@@ -173,6 +180,11 @@ def build(path: str, inpx_files: list[str], sigs: list[dict]) -> None:
             def book_on_disk(src_id: int, inpx_path: str, rec: dict) -> bool:
                 relpath = rec["container_relpath"]
                 if (inpx_path, relpath) not in books:
+                    if len(books) >= MAX_INDEX_CONTAINERS:
+                        raise inpx_common.InpxLimitError(
+                            "records name more than "
+                            f"{MAX_INDEX_CONTAINERS} containers"
+                        )
                     books[inpx_path, relpath] = _container_members(inpx_path, relpath)
                     con.execute(
                         "INSERT INTO container VALUES (?, ?, ?, ?)",
@@ -197,6 +209,11 @@ def build(path: str, inpx_files: list[str], sigs: list[dict]) -> None:
                         continue
                     size = rec["fields"][6].strip()  # SIZE, field 7 in every known layout
                     indexed += 1
+                    if indexed > MAX_INDEX_RECORDS:
+                        raise inpx_common.InpxLimitError(
+                            f"more than {MAX_INDEX_RECORDS} records have "
+                            "their book file on disk"
+                        )
                     batch.append((
                         indexed, src_id, inner, line.rstrip("\r\n"), int(deleted),
                         inpx_common.title_key(rec["author"], rec["title"]),

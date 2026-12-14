@@ -216,6 +216,73 @@ class IterInpxLines(unittest.TestCase):
                 list(ic.iter_inpx_lines(self.inpx))
 
 
+class InpxParsingLimits(unittest.TestCase):
+    """An INPX is third-party data: decompressing and parsing it is bounded,
+    and a catalog that crosses a limit fails cleanly (InpxLimitError)
+    instead of forcing unbounded memory, CPU or output."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = tmp.name
+
+    def write_inpx(self, **members):
+        path = os.path.join(self.dir, "lib.inpx")
+        with zipfile.ZipFile(path, "w") as zf:
+            for name, data in members.items():
+                zf.writestr(name, data)
+        return path
+
+    def test_line_longer_than_the_cap_fails_the_catalog(self):
+        with mock.patch.object(ic, "MAX_INPX_LINE_BYTES", 16):
+            path = self.write_inpx(a_inp="ok\r\n" + "x" * 20 + "\r\n")
+            with self.assertRaises(ic.InpxLimitError):
+                list(ic.iter_inpx_lines(path))
+
+    def test_too_many_records_fail_the_catalog(self):
+        with mock.patch.object(ic, "MAX_INPX_RECORDS", 3):
+            path = self.write_inpx(a_inp="one\ntwo\nthree\nfour\n")
+            with self.assertRaises(ic.InpxLimitError):
+                list(ic.iter_inpx_lines(path))
+
+    def test_declared_size_over_the_cap_fails_before_decompression(self):
+        def no_open(zf, name, *args, **kwargs):
+            raise AssertionError("a member was decompressed despite the preflight")
+
+        path = self.write_inpx(a_inp="0123456789" * 10)
+        with mock.patch.object(ic, "MAX_INPX_UNCOMPRESSED_BYTES", 10), \
+                mock.patch.object(zipfile.ZipFile, "open", no_open):
+            with self.assertRaises(ic.InpxLimitError):
+                list(ic.iter_inpx_lines(path))
+
+    def test_too_many_members_fail_the_catalog(self):
+        with mock.patch.object(ic, "MAX_INPX_MEMBERS", 2):
+            path = self.write_inpx(a_inp="one\n", b_inp="two\n", c_inp="three\n")
+            with self.assertRaises(ic.InpxLimitError):
+                list(ic.iter_inpx_lines(path))
+
+    def test_directory_entries_are_not_index_files(self):
+        path = self.write_inpx(**{"dir/": "", "dir/a.inp": "one\n"})
+        self.assertEqual(list(ic.iter_inpx_lines(path)), [("dir/a.inp", "one\n")])
+
+    def test_oversized_structure_info_is_ignored(self):
+        with mock.patch.object(ic, "MAX_STRUCTURE_INFO_BYTES", 8):
+            path = self.write_inpx(**{"structure.info": "AUTHOR;" + "x" * 50})
+            with self.assertLogs(ic.logger, "WARNING"):
+                self.assertIsNone(ic.read_inpx_field_names(path))
+
+    def test_structure_info_with_too_many_fields_is_ignored(self):
+        path = self.write_inpx(**{"structure.info": "A;B;C;D;E;F;G;H"})
+        with mock.patch.object(ic, "MAX_STRUCTURE_INFO_FIELDS", 4):
+            with self.assertLogs(ic.logger, "WARNING"):
+                self.assertIsNone(ic.read_inpx_field_names(path))
+        # Within the cap the names are still read.
+        with mock.patch.object(ic, "MAX_STRUCTURE_INFO_FIELDS", 10):
+            self.assertEqual(
+                ic.read_inpx_field_names(path), ["A", "B", "C", "D", "E", "F", "G", "H"]
+            )
+
+
 def zip64_ending(record_size: int) -> bytes:
     """A two-book zip whose ending is rewritten as zip64, like the big Lib.rus.ec
     archives, with the zip64 record's size field set to `record_size` (44 is
