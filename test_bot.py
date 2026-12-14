@@ -1693,6 +1693,15 @@ class Languages(unittest.IsolatedAsyncioTestCase):
         for lang, strings in i18n.STRINGS.items():
             self.assertEqual(shape(strings), shape(i18n.STRINGS["en"]), lang)
 
+    def test_a_broken_locale_file_is_named_in_the_error(self):
+        import i18n
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "fr.json")
+            with open(path, "w") as f:
+                f.write("{nope")
+            with self.assertRaisesRegex(RuntimeError, "fr.json"):
+                i18n._load_locale(path)
+
     async def test_choice_is_saved_and_used_for_replies(self):
         import i18n
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(

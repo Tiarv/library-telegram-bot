@@ -20,10 +20,23 @@ DEFAULT_LANG = "en"
 LOCALES_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "locales")
 
 STRINGS: dict[str, dict[str, str]] = {}
+
+
+def _load_locale(path: str) -> dict[str, str]:
+    """The templates of one locale file. A broken one stops the whole bot
+    from starting, so the error must name it."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError) as e:
+        raise RuntimeError(
+            f"Cannot load locale file {os.path.basename(path)}: {e}"
+        ) from e
+
+
 for _name in sorted(os.listdir(LOCALES_DIR)):
     if _name.endswith(".json"):
-        with open(os.path.join(LOCALES_DIR, _name), encoding="utf-8") as _f:
-            STRINGS[_name[:-5]] = json.load(_f)
+        STRINGS[_name[:-5]] = _load_locale(os.path.join(LOCALES_DIR, _name))
 
 LANG: contextvars.ContextVar[str] = contextvars.ContextVar("lang", default=DEFAULT_LANG)
 
