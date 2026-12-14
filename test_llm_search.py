@@ -1,5 +1,7 @@
 """Run with: python3 -m unittest"""
+import gzip
 import json
+import tracemalloc
 import unittest
 from unittest import mock
 
@@ -19,6 +21,18 @@ def call(name, args, call_id="c1"):
     arguments = args if isinstance(args, str) else json.dumps(args)
     return {"tool_calls": [{"id": call_id, "type": "function",
                             "function": {"name": name, "arguments": arguments}}]}
+
+
+class _PageBody(httpx.AsyncByteStream):
+    """A page body as a live stream, like a real transport: fetch_page reads
+    aiter_raw(), which a buffered httpx.Response(content=...) has already
+    consumed in its __init__ (aiter_bytes() alone tolerates that)."""
+
+    def __init__(self, body):
+        self.body = body if isinstance(body, bytes) else body.encode()
+
+    async def __aiter__(self):
+        yield self.body
 
 
 class FakeWorld:
@@ -48,7 +62,7 @@ class FakeWorld:
                    f"{request.url.raw_path.decode('ascii')}"
         self.page_requests.append(page_url)
         status, headers, body = self.pages[page_url]
-        return httpx.Response(status, headers=headers, text=body)
+        return httpx.Response(status, headers=headers, stream=_PageBody(body))
 
     async def run(self, request="как Солярис", cfg=CFG, search=lambda q: ([SOLARIS], False), progress=None):
         async def resolve(host):
@@ -371,6 +385,35 @@ class FetchPage(unittest.IsolatedAsyncioTestCase):
     async def test_binary_content_is_refused(self):
         pages = {"https://books.test/b.pdf": (200, {"content-type": "application/pdf"}, "%PDF")}
         result, _ = await self.fetch("https://books.test/b.pdf", pages)
+        self.assertIsInstance(result, llm_search.PageRefused)
+
+    async def test_gzip_page_is_read(self):
+        pages = {"https://books.test/gz": (200, {"content-type": "text/plain",
+                                                 "content-encoding": "gzip"},
+                                          gzip.compress("Ветер".encode()))}
+        result, world = await self.fetch("https://books.test/gz", pages)
+        self.assertEqual(result, ("https://books.test/gz", "Ветер"))
+        # only what we decode ourselves is advertised
+        self.assertEqual(world.page_connections[0].headers["accept-encoding"], "gzip")
+
+    async def test_a_compressed_bomb_decodes_only_up_to_the_cap(self):
+        # aiter_bytes() used to hand the whole expansion to the size check as
+        # one decoded chunk; here 32 MB of "text", GiBs from a real bomb.
+        bomb = gzip.compress(b"A" * (32 << 20), 1)
+        pages = {"https://books.test/big": (200, {"content-type": "text/plain",
+                                                  "content-encoding": "gzip"}, bomb)}
+        with mock.patch.object(llm_search, "PAGE_MAX_BYTES", 64 << 10):
+            tracemalloc.start()
+            result, _ = await self.fetch("https://books.test/big", pages)
+            peak = tracemalloc.get_traced_memory()[1]
+            tracemalloc.stop()
+        self.assertEqual(result[1], "A" * llm_search.PAGE_MAX_CHARS)
+        self.assertLess(peak, 8 << 20)  # decoding the whole bomb would peak at 32 MB
+
+    async def test_an_encoding_we_did_not_ask_for_is_refused(self):
+        pages = {"https://books.test/br": (200, {"content-type": "text/plain",
+                                                 "content-encoding": "br"}, b"xxx")}
+        result, _ = await self.fetch("https://books.test/br", pages)
         self.assertIsInstance(result, llm_search.PageRefused)
 
 

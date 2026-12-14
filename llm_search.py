@@ -19,6 +19,7 @@ import ipaddress
 import json
 import logging
 import socket
+import zlib
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
 from typing import Awaitable, Callable, NamedTuple
@@ -309,7 +310,7 @@ async def fetch_page(url: str) -> tuple[str, str]:
                     async with client.stream(
                         "GET",
                         request_url,
-                        headers=[(b"Host", target.netloc)],
+                        headers=[(b"Host", target.netloc), (b"accept-encoding", b"gzip")],
                         timeout=PAGE_TIMEOUT_SECONDS,
                         follow_redirects=False,
                         extensions=extensions,
@@ -321,10 +322,31 @@ async def fetch_page(url: str) -> tuple[str, str]:
                         ctype = response.headers.get("content-type", "").lower()
                         if not ctype.startswith(("text/html", "text/plain", "application/xhtml")):
                             raise PageRefused(f"not a text page ({ctype or 'no content type'})")
+                        encoding = response.headers.get("content-encoding", "").strip().lower()
+                        # Not aiter_bytes(): its decoded chunk is bounded only by
+                        # what the server's compressed stream expands to, so a
+                        # gzip bomb arrived as one oversized chunk, past the cap.
+                        # Inflate here instead: zlib's max_length caps each piece
+                        # at the remaining allowance (the unconsumed rest waits
+                        # in unconsumed_tail, dropped once the cap is reached),
+                        # and the wire cap stops a stream that pads after its
+                        # end. gzip is the only encoding we advertise; anything
+                        # else a server sends is refused, not decoded.
+                        if encoding in ("gzip", "x-gzip"):
+                            inflate = zlib.decompressobj(16 + zlib.MAX_WBITS)
+                        elif encoding not in ("", "identity"):
+                            raise PageRefused(f"unsupported content encoding ({encoding})")
+                        else:
+                            inflate = None
                         body = b""
-                        async for chunk in response.aiter_bytes():
-                            body += chunk
-                            if len(body) >= PAGE_MAX_BYTES:
+                        wire = 0
+                        async for chunk in response.aiter_raw():
+                            wire += len(chunk)
+                            body += (chunk if inflate is None else
+                                     inflate.decompress(chunk, PAGE_MAX_BYTES - len(body)))
+                            # Breaking here also keeps the next max_length ≥ 1
+                            # (0 would mean unlimited to zlib).
+                            if len(body) >= PAGE_MAX_BYTES or wire >= PAGE_MAX_BYTES:
                                 break
                         text = body[:PAGE_MAX_BYTES].decode(response.encoding or "utf-8", "replace")
                         if "html" in ctype:
