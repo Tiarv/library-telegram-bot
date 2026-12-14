@@ -143,6 +143,26 @@ class Loop(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.external, [("Free", "https://books.test/free")])
         self.assertEqual(world.tool_outputs(), ["https://books.test/free\n\nFree book"])
 
+    async def test_answer_text_keeps_only_fetched_links(self):
+        # The same provenance rule as `external`: Telegram makes plain-text
+        # URLs clickable, so an invented link must not ride the answer.
+        html = "<html><body><p>Free book</p></body></html>"
+        world = FakeWorld(
+            [
+                call("fetch_page", {"url": "https://books.test/free"}),
+                call("finish", {"answer": "Читайте https://books.test/free "
+                                          "(или https://phish.test/, или tg://phish/bot)",
+                                "record_ids": []}),
+            ],
+            pages={"https://books.test/free": (200, {"content-type": "text/html"}, html)},
+        )
+        self.assertEqual((await world.run()).answer,
+                         "Читайте https://books.test/free (или , или )")
+
+    async def test_plain_text_reply_keeps_only_fetched_links(self):
+        world = FakeWorld([{"content": "См. www.phish.test/x"}])
+        self.assertEqual((await world.run()).answer, "См.")
+
     async def test_last_step_must_finish(self):
         cfg = llm_search.Config(**{**CFG.__dict__, "max_steps": 2})
         world = FakeWorld([

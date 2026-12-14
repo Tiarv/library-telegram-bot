@@ -10,7 +10,8 @@ Any OpenAI-compatible chat-completions endpoint with tool calling works
 
 The model can only pick records it was shown, and an external link only
 if it opened that exact URL with fetch_page: nothing it invents reaches
-the user as a book or a link.
+the user as a book or a link. The free-form answer is held to the same
+rule: URLs it did not open are stripped from it.
 """
 from __future__ import annotations
 
@@ -18,6 +19,7 @@ import asyncio
 import ipaddress
 import json
 import logging
+import re
 import socket
 import zlib
 from dataclasses import dataclass, field
@@ -85,7 +87,8 @@ here, so offer it like any other edition.
 In finish.answer, reply briefly in the user's language and say why you \
 picked these books; if nothing fitting was found, say so. Write it as plain \
 text without Markdown (no **, # or links in brackets): it is shown as is. \
-external may list \
+A URL in it stays only if you opened that exact URL with fetch_page, so \
+put links in external. external may list \
 legally free copies only if you opened that exact URL with fetch_page.\
 """
 
@@ -213,6 +216,23 @@ class Result:
 
 class LLMError(Exception):
     """The endpoint failed or answered something unusable."""
+
+
+# Telegram turns http(s)://, tg:// and www. URLs in plain text into live
+# links, so the free-form answer needs the same provenance rule as
+# `external`: without it, a poisoned catalog field or fetched page could
+# phish through the answer even though `external` is checked.
+_URL_RE = re.compile(r"(?<![\w@])(?:https?://|tg://|www\.)\S+", re.IGNORECASE)
+_URL_TRAILING = ".,;:!?)\"'…»"  # sentence punctuation \S+ swallows with the URL
+
+
+def _verified_text(text: str, fetched: set[str]) -> str:
+    """`text` with every URL removed that the model did not actually open."""
+    def keep(match: re.Match) -> str:
+        url = match.group(0)
+        body = url.rstrip(_URL_TRAILING)
+        return url if body in fetched else url[len(body):]  # keep sentence punctuation
+    return _URL_RE.sub(keep, text)
 
 
 # --- fetch_page ---
@@ -614,8 +634,8 @@ async def run(
         for item in args.get("external") or []:
             if isinstance(item, dict) and isinstance(item.get("url"), str) and item["url"] in fetched:
                 external.append((str(item.get("title") or item["url"]), item["url"]))
-        return Result(answer.strip(), picked[:MAX_PICKS], external[:MAX_EXTERNAL],
-                      max(0, len(picked) - MAX_PICKS), usage)
+        return Result(_verified_text(answer, fetched).strip(), picked[:MAX_PICKS],
+                      external[:MAX_EXTERNAL], max(0, len(picked) - MAX_PICKS), usage)
 
     tools = {"search_catalog": search_catalog, "fetch_page": open_page}
     for step in range(cfg.max_steps):
@@ -628,7 +648,7 @@ async def run(
             # Citations carry "utm_source=openai"; the model may quote either form.
             fetched.update((url, url.replace("?utm_source=openai", "").replace("&utm_source=openai", "")))
         if not turn.calls:
-            return Result(turn.text.strip(), usage=usage)
+            return Result(_verified_text(turn.text, fetched).strip(), usage=usage)
         for call_id, name, arguments in turn.calls:
             try:
                 args = json.loads(arguments or "{}")
