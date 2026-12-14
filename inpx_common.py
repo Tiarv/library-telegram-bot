@@ -111,6 +111,17 @@ MAX_INPX_LINE_BYTES = 256 * 1024           # one record line
 MAX_STRUCTURE_INFO_BYTES = 1024**2         # structure.info, decompressed
 MAX_STRUCTURE_INFO_FIELDS = 64             # columns one structure.info may declare
 
+# Caps on what any zip opened here (an INPX or a book container) may
+# declare, checked from the file tail before it is opened: zipfile
+# buffers the whole central directory at open (one ZipInfo per member,
+# namelist() the names again), so a crafted archive declaring millions of
+# members, or a giant central directory, is an out-of-memory kill, not a
+# parsing failure the MAX_INPX_* caps above can still catch. A zip that
+# under-declares only skips the check: zipfile never reads more than
+# these two fields say. Real archives sit orders of magnitude below.
+MAX_ZIP_MEMBERS = 2_000_000
+MAX_ZIP_CENTRAL_DIR_BYTES = 512 * 1024 * 1024
+
 
 class InpxLimitError(Exception):
     """An INPX crossed a parsing limit (MAX_INPX_*); its data is untrusted."""
@@ -153,6 +164,7 @@ def iter_inpx_lines(inpx_path: str):
     too: zipfile stops a member at its declared size, but the limits must
     not depend on that.
     """
+    _refuse_oversized_zip(inpx_path)
     with zipfile.ZipFile(inpx_path, "r") as zf:
         members = [
             zi for zi in zf.infolist()
@@ -425,6 +437,7 @@ def read_inpx_field_names(inpx_path: str) -> list[str] | None:
     and a failed read must not stick until restart.
     """
     try:
+        _refuse_oversized_zip(inpx_path)
         with zipfile.ZipFile(inpx_path, "r") as zf:
             struct_name = _find_structure_info_name(zf.namelist())
             if not struct_name:
@@ -570,6 +583,59 @@ def _zip64_record_size_fix(path: str) -> int | None:
             or struct.unpack("<Q", tail[record + 4:record + 12])[0] != 56):
         return None
     return start + record + 4
+
+
+def _zip_declared_sizes(path: str) -> tuple[int, int] | None:
+    """
+    (members, central-directory bytes) a zip's end-of-central-directory
+    records declare, read from the file tail without opening the archive,
+    or None when the tail holds no consistent EOCD (zipfile then reports
+    the file its own way). zip64 records are followed when the EOCD's
+    fields carry the zip64 markers.
+    """
+    size = os.path.getsize(path)
+    with open(path, "rb") as f:
+        f.seek(max(0, size - 65557))  # the EOCD and its whole possible comment
+        tail = f.read()
+        eocd = tail.rfind(b"PK\x05\x06")
+        if eocd < 0 or eocd + 22 > len(tail):
+            return None
+        # A signature inside the file comment would fake an EOCD: only one
+        # whose comment length reaches exactly the file end is the real one.
+        if eocd + 22 + struct.unpack("<H", tail[eocd + 20:eocd + 22])[0] != len(tail):
+            return None
+        members = struct.unpack("<H", tail[eocd + 10:eocd + 12])[0]
+        cd_bytes = struct.unpack("<I", tail[eocd + 12:eocd + 16])[0]
+        if members == 0xFFFF or cd_bytes == 0xFFFFFFFF:
+            # zip64: the locator sits right before the EOCD and names the record.
+            locator = eocd - 20
+            if locator >= 0 and tail[locator:locator + 4] == b"PK\x06\x07":
+                f.seek(struct.unpack("<Q", tail[locator + 8:locator + 16])[0])
+                record = f.read(48)
+                # The mis-sized Lib.rus.ec records (see _zip64_record_size_fix)
+                # are damaged only in their own size field, not these two.
+                if len(record) == 48 and record[:4] == b"PK\x06\x06":
+                    return (struct.unpack("<Q", record[32:40])[0],
+                            struct.unpack("<Q", record[40:48])[0])
+        return members, cd_bytes
+
+
+def _refuse_oversized_zip(path: str) -> None:
+    """
+    Raise InpxLimitError when a zip's end records declare more members or
+    central-directory bytes than the caps allow, before zipfile would
+    buffer either. Callers treat the error like any unreadable archive.
+    """
+    sizes = _zip_declared_sizes(path)
+    if sizes is None:
+        return
+    members, cd_bytes = sizes
+    if members > MAX_ZIP_MEMBERS or cd_bytes > MAX_ZIP_CENTRAL_DIR_BYTES:
+        raise InpxLimitError(
+            f"{path} declares {members} members and {cd_bytes} bytes of "
+            f"central directory (max {MAX_ZIP_MEMBERS} members, "
+            f"{MAX_ZIP_CENTRAL_DIR_BYTES} bytes)"
+        )
 
 
 def _kill_unrar_group(p: subprocess.Popen) -> None:
@@ -843,9 +909,10 @@ class LooseContainer:
 
     def _zip_names(self, wrapper: str) -> list[str]:
         try:
+            _refuse_oversized_zip(wrapper)
             with zipfile.ZipFile(wrapper) as zf:
                 return [i.filename for i in zf.infolist() if not i.is_dir()]
-        except (zipfile.BadZipFile, OSError) as e:
+        except (zipfile.BadZipFile, OSError, InpxLimitError) as e:
             logger.warning("Cannot list %s (%s)", wrapper, e)
             return []
 
@@ -982,6 +1049,7 @@ class LooseContainer:
         if kind == "wrap":
             wrapper, inner = what
             if self._wrapper_kind(wrapper) == "zip":
+                _refuse_oversized_zip(wrapper)
                 zf = zipfile.ZipFile(wrapper)
                 try:
                     return _ZipMember(zf, zf.open(inner))
@@ -1017,6 +1085,7 @@ def open_container(path: str):
     """
     if os.path.isdir(path):
         return LooseContainer(path)
+    _refuse_oversized_zip(path)
     try:
         return zipfile.ZipFile(path, "r")
     except zipfile.BadZipFile as e:

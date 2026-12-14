@@ -339,6 +339,55 @@ class MisSizedZip64Record(unittest.TestCase):
             ic.open_container(truncated)
 
 
+class ZipDeclarationCaps(unittest.TestCase):
+    """A hostile zip can promise millions of members, or a giant central
+    directory, in its end records: the refusal must come before zipfile
+    buffers either (an OOM kill is not a clean failure)."""
+
+    def write(self, data):
+        tmp = tempfile.NamedTemporaryFile(suffix=".zip", delete=False)
+        self.addCleanup(os.remove, tmp.name)
+        with tmp:
+            tmp.write(data)
+        return tmp.name
+
+    def small_zip(self):
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr("1.fb2", "book")
+        return buf.getvalue()
+
+    def test_over_the_member_cap_is_refused_before_opening(self):
+        data = self.small_zip()
+        eocd = data.rfind(b"PK\x05\x06")
+        # a zip64 record declaring 3M members, its locator, then the EOCD
+        record = struct.pack("<IQHHIIQQQQ", 0x06064B50, 44, 45, 45, 0, 0,
+                             3_000_000, 3_000_000, 100, 0)
+        locator = struct.pack("<IIQI", 0x07064B50, 0, eocd, 1)
+        ending = struct.pack("<IHHHHIIH", 0x06054B50, 0, 0, 0xFFFF, 0xFFFF,
+                             100, 0, 0)
+        path = self.write(data[:eocd] + record + locator + ending)
+        with self.assertRaisesRegex(ic.InpxLimitError, "3000000 members"):
+            ic.open_container(path)
+        with self.assertRaisesRegex(ic.InpxLimitError, "3000000 members"):
+            list(ic.iter_inpx_lines(path))
+
+    def test_over_the_central_directory_cap_is_refused(self):
+        data = bytearray(self.small_zip())
+        eocd = data.rfind(b"PK\x05\x06")
+        struct.pack_into("<I", data, eocd + 12, ic.MAX_ZIP_CENTRAL_DIR_BYTES + 1)
+        path = self.write(bytes(data))
+        with self.assertRaisesRegex(ic.InpxLimitError, "bytes of"):
+            ic.open_container(path)
+
+    def test_small_and_zip64_archives_still_open(self):
+        with ic.open_container(self.write(self.small_zip())) as zf:
+            self.assertEqual(zf.namelist(), ["1.fb2"])
+        with ic.open_container(self.write(zip64_ending(56))) as zf:
+            # the mis-sized Lib.rus.ec defect: declared sizes stay under the caps
+            self.assertEqual(zf.namelist(), ["1.fb2", "dir/2.fb2"])
+
+
 class LooseContainer(unittest.TestCase):
     """A directory of loose book files behind the ZipFile interface."""
 
