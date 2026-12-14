@@ -30,7 +30,7 @@ import sys
 import zipfile
 from collections import Counter
 
-from inpx_common import BOOK_EXTS, LooseContainer
+from inpx_common import BOOK_EXTS, LooseContainer, resolves_inside
 
 SEP = "\x04"
 LANG = "en"
@@ -141,7 +141,9 @@ def iter_source_files(source: str):
     date-named folder: 2003-05-19, 2005-07-29&30&31, 2010-10-UNKNOWN,
     the bare year of an "uns" tree (2011/uns/07/...), and any author
     subfolders inside them. Only directory names carry the date: a file
-    named after a year in an undated folder stays out."""
+    named after a year in an undated folder stays out. Files are yielded
+    as found, symlinks included; build() drops the ones whose resolved
+    path leaves the source folder, which the bot would refuse to serve."""
     for dp, dns, fns in os.walk(source):
         dns.sort()
         if not fns:
@@ -224,6 +226,12 @@ def build(source: str, out_inpx: str) -> dict:
     skipped: Counter = Counter()
     wrappers = LooseContainer(source).wrapper_members()
     for path, rel, date in iter_source_files(source):
+        if os.path.islink(path) and not resolves_inside(source, path):
+            # the bot refuses such a file at /get; a record for it would
+            # only publish the outside target's size — or, for a
+            # wrapper, its member names — through /info and /dump
+            skipped["symlink outside the source folder"] += 1
+            continue
         try:
             member, size, ext = describe(path, rel, wrappers)
         except Skip as e:

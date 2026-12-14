@@ -626,6 +626,16 @@ class _ZipMember:
         self.close()
 
 
+def resolves_inside(root: str, path: str) -> bool:
+    """The path is a file inside root once symlinks are resolved, so a
+    symlinked entry cannot expose or serve a file from outside it."""
+    if not os.path.isfile(path):
+        return False
+    # join(..., "") adds a trailing separator, except to "/" itself.
+    return os.path.realpath(path).startswith(
+        os.path.join(os.path.realpath(root), ""))
+
+
 class LooseContainer:
     """
     A directory of book files behind the ZipFile interface the bot reads
@@ -638,7 +648,9 @@ class LooseContainer:
     of the directory, read from the wrapper on demand (unrar for rar,
     zipfile for zip). Names with '..' or absolute paths are refused, and so
     are symlinks that leave the directory, like resolve_container_path
-    refuses them for the container itself.
+    refuses them for the container itself — by namelist() and
+    wrapper_members() as well, so an escaping symlink's existence, size
+    or archive members are never indexed or cataloged.
     """
 
     def __init__(self, root: str):
@@ -652,12 +664,7 @@ class LooseContainer:
     def _contained(self, path: str) -> bool:
         """The path is a file inside the root once symlinks are resolved:
         a symlinked member must not serve a file from outside the library."""
-        if not os.path.isfile(path):
-            return False
-        # join(..., "") adds a trailing separator, except to "/" itself.
-        return os.path.realpath(path).startswith(
-            os.path.join(os.path.realpath(self.root), "")
-        )
+        return resolves_inside(self.root, path)
 
     def _direct(self, name: str) -> str | None:
         if not name or name.startswith("/") or ".." in name.split("/"):
@@ -798,6 +805,11 @@ class LooseContainer:
                 dns.sort()
                 for fn in sorted(fns):
                     path = os.path.join(dp, fn)
+                    # a symlink leaving the library is not listed either:
+                    # /get would refuse it, and listing it would read the
+                    # outside archive it points at
+                    if os.path.islink(path) and not self._contained(path):
+                        continue
                     kind = self._wrapper_kind(path)
                     if kind:
                         entries.append((
@@ -832,6 +844,9 @@ class LooseContainer:
                 dns.sort()
                 for fn in sorted(fns):
                     path = os.path.join(dp, fn)
+                    # only what /get could serve is listed (docstring above)
+                    if os.path.islink(path) and not self._contained(path):
+                        continue
                     rel = os.path.relpath(path, self.root).replace(os.sep, "/")
                     inners = wrappers.get(rel)
                     if inners is not None:

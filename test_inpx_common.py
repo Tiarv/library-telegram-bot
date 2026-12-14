@@ -372,6 +372,32 @@ class LooseContainer(unittest.TestCase):
                     with self.assertRaises(KeyError):
                         cf.read(name)
 
+    def test_symlinks_leaving_the_tree_are_not_listed(self):
+        # What read() refuses must not be indexed either: listing an
+        # escaping symlink would publish the outside file's existence
+        # and size, and — for a wrapper — its member names.
+        outside = os.path.dirname(self.root)
+        secret_fb2 = os.path.join(outside, "secret.fb2")
+        with open(secret_fb2, "wb") as f:
+            f.write(b"secret")
+        secret_zip = os.path.join(outside, "secret.zip")
+        with zipfile.ZipFile(secret_zip, "w") as z:
+            z.writestr("dir/book.html", b"secret book")
+        os.symlink(secret_fb2, os.path.join(
+            self.root, "2003", "2003-05-19", "link.fb2"))
+        os.symlink(secret_zip, os.path.join(
+            self.root, "2003", "2003-05-19", "leak.zip"))
+        # a symlink that stays inside is ordinary library data
+        os.symlink(self.book, os.path.join(
+            self.root, "2003", "2003-05-19", "inside.lit"))
+
+        cf = ic.LooseContainer(self.root)
+        names = cf.namelist()
+        self.assertIn("2003/2003-05-19/inside.lit", names)
+        self.assertNotIn("2003/2003-05-19/link.fb2", names)
+        self.assertNotIn("2003/2003-05-19/leak.zip/dir/book.html", names)
+        self.assertNotIn("2003/2003-05-19/leak.zip", cf.wrapper_members())
+
 
 class UnrarBounds(unittest.TestCase):
     """unrar on a third-party wrapper is untrusted work: listing and

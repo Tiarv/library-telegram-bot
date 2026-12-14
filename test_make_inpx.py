@@ -249,6 +249,39 @@ class Build(unittest.TestCase):
         self.assertEqual(books["Mort"][0]["fields"][10], "2010-12")  # UNKNOWN month
         self.assertEqual(books["Love at First Flight"][0]["author"], "Marie Force")
 
+    def test_symlinks_leaving_the_source_are_not_cataloged(self):
+        # A record for an escaping symlink would publish the outside
+        # target's size — or, for a wrapper, its member names — through
+        # /info and /dump; /get would only refuse it afterwards.
+        write(self.src, "2003/2003-05-19/Good - Book.txt", b"good")
+        outside = os.path.join(self.tmp, "outside")
+        os.makedirs(outside)
+        with open(os.path.join(outside, "secret.epub"), "wb") as f:
+            f.write(b"secret")
+        with zipfile.ZipFile(os.path.join(outside, "wrap.zip"), "w") as z:
+            z.writestr("dir/book.html", b"secret")
+        os.symlink(os.path.join(outside, "secret.epub"),
+                   os.path.join(self.src, "2003", "2003-05-19",
+                                "Stolen - Book (epub).epub"))
+        os.symlink(os.path.join(outside, "wrap.zip"),
+                   os.path.join(self.src, "2003", "2003-05-19",
+                                "Stolen - Wrap (html).zip"))
+        # a symlink that stays inside is ordinary library data
+        os.symlink(os.path.join(self.src, "2003", "2003-05-19", "Good - Book.txt"),
+                   os.path.join(self.src, "2003", "2003-05-19", "Link - Book.txt"))
+
+        res = make_inpx.build(self.src, self.out)
+        self.assertEqual(res["skipped"]["symlink outside the source folder"], 2)
+        names = set()
+        for inner, line in ic.iter_inpx_lines(self.out):
+            rec = ic.parse_inpx_record(line, 12, inner)
+            self.assertIsNotNone(rec, line)
+            names.add(rec["inner_book_name"])
+        self.assertEqual(names, {
+            "2003/2003-05-19/Good - Book.txt",
+            "2003/2003-05-19/Link - Book.txt",
+        })
+
     def test_rejects_control_delimiters_in_names(self):
         # a supplier must not forge fields or records through a file or
         # archive member name carrying the record's own delimiters
