@@ -53,6 +53,7 @@
 
   "ask_not_configured": "AI search is not set up (no [llm] section in bot.conf).",
   "ask_busy": "Your previous AI request is still running, please wait.",
+  "ask_cut": "Note: the model sees only the first {limit} characters of the request; the rest is cut off.",
   "ask_thinking": "🤔 Picking books…",
   "ask_thinking_elapsed": "🤔 Picking books… {seconds} s",
   "ask_timeout": "The AI did not answer in time. Try again or refine the request.",

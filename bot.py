@@ -1400,6 +1400,8 @@ async def run_ask(message, key: tuple[int, int] | None, request: str) -> None:
         return
     ASK_BUSY.add(key)
     try:
+        if len(request) > LLM_MAX_REQUEST_CHARS:
+            await message.reply_text(t("ask_cut", limit=LLM_MAX_REQUEST_CHARS))
         status = await message.reply_text(t("ask_thinking"))
         started = time.monotonic()
         steps: list[str] = []

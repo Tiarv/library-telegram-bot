@@ -1643,6 +1643,19 @@ class Ask(unittest.IsolatedAsyncioTestCase):
             await bot.ask_cmd(update, SimpleNamespace(args=["x"]))
         self.assertIn("still running", update.effective_message.reply_text.await_args[0][0])
 
+    async def test_long_request_is_cut_and_the_user_told(self):
+        request = "x" * (bot.LLM_MAX_REQUEST_CHARS + 500)
+        update = fake_update("/ask " + request)
+        update.effective_message.reply_text.return_value = SimpleNamespace(
+            edit_text=mock.AsyncMock(), delete=mock.AsyncMock())
+        with mock.patch.object(bot.llm_search, "run",
+                               return_value=bot.llm_search.Result("ok")) as run, \
+                mock.patch.object(bot, "send_long_text"):
+            await bot.ask_cmd(update, SimpleNamespace(args=[request]))
+        self.assertEqual(len(run.await_args[0][0]), bot.LLM_MAX_REQUEST_CHARS)
+        self.assertIn(str(bot.LLM_MAX_REQUEST_CHARS),
+                      update.effective_message.reply_text.await_args_list[0][0][0])
+
     async def test_empty_find_offers_the_button_and_the_button_asks(self):
         update = fake_update("солярис море")
         with tempfile.TemporaryDirectory() as tmp:
