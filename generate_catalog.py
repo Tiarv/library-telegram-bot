@@ -226,7 +226,9 @@ def _catalog_rows(inpx_files: List[str], columns: Dict[str, List[str]], undelete
             row = dict(
                 zip(cols, (inpx_common.sanitize_csv_cell(p.strip()) for p in parts))
             )
-            row["source_inpx"] = source_name
+            # The last path components can still begin with '=', '+', '-'
+            # or '@' in a crafted catalog placement: same cell rules.
+            row["source_inpx"] = inpx_common.sanitize_csv_cell(source_name)
             # An index file's name is a zip entry name, i.e. also
             # third-party data: sanitise it like the record fields.
             row["index_inner_name"] = inpx_common.sanitize_csv_cell(inner_name)

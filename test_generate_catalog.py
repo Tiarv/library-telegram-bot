@@ -174,6 +174,21 @@ class Generator(unittest.TestCase):
             titles.append([row[2] for row in rows[1:]])
         self.assertEqual(titles, [["One", "Two"], ["Three", "Taken off"]])
 
+    def test_source_inpx_cell_is_formula_sanitised(self):
+        # A catalog placed in a folder named like a formula must not put
+        # a live formula in the CSV's path-derived source_inpx column.
+        crafted = os.path.join(os.path.dirname(self.inpx), "=lib", "lib.inpx")
+        os.makedirs(os.path.dirname(crafted))
+        with open(os.path.join(os.path.dirname(self.inpx), "bot.conf"), "w") as f:
+            f.write(f"[bot]\ninpx_files = {crafted}\n")
+        self.write_inpx("a.inp", record("Solaris"), path=crafted)
+        gc.main()
+
+        with zipfile.ZipFile(os.path.join(self.cache, self.meta()["parts"][0])) as zf:
+            text = zf.read(zf.namelist()[0]).decode("utf-8")
+        rows = list(csv.reader(io.StringIO(text)))
+        self.assertEqual(rows[1][-2], "'=lib/lib.inpx")
+
     def test_byte_limit_below_the_header_still_puts_one_row_in_each_part(self):
         self.write_inpx("a.inp", record("One") + record("Two"))
         with mock.patch.object(gc, "MAX_PART_UNCOMPRESSED_BYTES", 1):
