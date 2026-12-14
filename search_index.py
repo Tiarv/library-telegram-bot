@@ -74,13 +74,15 @@ def _built_from(con: sqlite3.Connection) -> dict | None:
     return json.loads(row[0]) if row else None
 
 
-def _container_sig(inpx_path: str, relpath: str) -> tuple[int, float]:
+def _container_sig(inpx_path: str, relpath: str, real: str | None = None) -> tuple[int, float]:
     """(size, ctime) of a record's container, (-1, 0.0) when there is none.
     ctime, not mtime: a chmod that makes an unreadable archive readable must
-    also trigger a rebuild."""
-    real = inpx_common.resolve_container_path(inpx_path, relpath)
-    if not real:
-        return -1, 0.0
+    also trigger a rebuild. `real` skips resolving a path the caller
+    already resolved."""
+    if real is None:
+        real = inpx_common.resolve_container_path(inpx_path, relpath)
+        if not real:
+            return -1, 0.0
     st = os.stat(real)
     return st.st_size, st.st_ctime
 
@@ -185,10 +187,13 @@ def build(path: str, inpx_files: list[str], sigs: list[dict]) -> None:
                             "records name more than "
                             f"{MAX_INDEX_CONTAINERS} containers"
                         )
-                    books[inpx_path, relpath] = _container_members(inpx_path, relpath)
+                    entry = _container_members(inpx_path, relpath)
+                    books[inpx_path, relpath] = entry[0] if entry else None
                     con.execute(
                         "INSERT INTO container VALUES (?, ?, ?, ?)",
-                        (src_id, relpath, *_container_sig(inpx_path, relpath)),
+                        (src_id, relpath,
+                         *_container_sig(inpx_path, relpath,
+                                         entry[1] if entry else None)),
                     )
                 members = books[inpx_path, relpath]
                 # Like inpx_common.locate_book_member: exact name, then basename.
@@ -273,13 +278,13 @@ def build(path: str, inpx_files: list[str], sigs: list[dict]) -> None:
                 pass
 
 
-def _container_members(inpx_path: str, relpath: str) -> tuple[set, set] | None:
+def _container_members(inpx_path: str, relpath: str) -> tuple[tuple[set, set], str] | None:
     """
-    The member names (whole and basenames) of a record's container, or None
-    when it is missing, not a readable zip, or not readable by this user (a
-    lasting state: failing on it would stop every later build). Other read
-    errors propagate: a passing I/O hiccup must fail the build, not drop a
-    whole archive.
+    ((member names, member basenames), resolved container path) of a
+    record's container, or None when it is missing, not a readable zip, or
+    not readable by this user (a lasting state: failing on it would stop
+    every later build). Other read errors propagate: a passing I/O hiccup
+    must fail the build, not drop a whole archive.
     """
     real = inpx_common.resolve_container_path(inpx_path, relpath)
     if not real:
@@ -293,7 +298,7 @@ def _container_members(inpx_path: str, relpath: str) -> tuple[set, set] | None:
         logger.warning("Container %s is not a readable zip (%s): its records are left out",
                        real, e)
         return None
-    return set(names), {os.path.basename(n) for n in names}
+    return (set(names), {os.path.basename(n) for n in names}), real
 
 
 def search(
