@@ -46,7 +46,10 @@ file — and the cost of rewriting it — grow without bound.
 Book retrievals, catalog exports, and fallback full-catalog scans share two
 expensive-operation slots, with at most one such operation per user. Buffered
 uploads also share a memory budget, so a busy bot rejects another large send
-before reading the file and asks the user to retry shortly.
+before reading the file and asks the user to retry shortly. A retrieval keeps
+a status message updated — fetching, converting, sending with size and
+elapsed seconds — and removes it when the book arrives, so a long send is
+never silent.
 
 Result lists show each edition's language and format, e.g. `[en fb2]`. When `/find`
 finds nothing and `/ask` is configured, a button offers to ask the LLM instead. A list

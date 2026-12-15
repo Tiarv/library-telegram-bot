@@ -798,7 +798,63 @@ class SendOriginalBook(unittest.IsolatedAsyncioTestCase):
                 await bot.pickfmt(update, SimpleNamespace(args=["1"]))
             self.assertFalse(os.path.exists(book))
         self.assertEqual(update.effective_message.reply_document.await_count, 2)
-        update.effective_message.reply_text.assert_not_awaited()
+        # The only chat text is the fetch status (removed afterwards): the
+        # retried send needs no error message.
+        reply = update.effective_message.reply_text
+        self.assertEqual(reply.await_count, 1)
+        self.assertTrue(reply.await_args[0][0].startswith("Fetching book 1"))
+        reply.return_value.delete.assert_awaited()
+
+
+class GetProgress(unittest.IsolatedAsyncioTestCase):
+    """A /get of a big book is silent for minutes; the status message must
+    say what is happening and stay visibly alive until the book arrives."""
+
+    def cache_one(self):
+        bot.MATCH_CACHE[(1, 1)] = ([{"ext": "fb2"}], False, "aaaaaaaa")
+        self.addCleanup(bot.MATCH_CACHE.clear)
+
+    async def test_status_follows_the_book_and_shows_elapsed_seconds(self):
+        self.cache_one()
+        with tempfile.TemporaryDirectory() as tmp:
+            book = os.path.join(tmp, "100.fb2")
+            with open(book, "wb") as f:
+                f.write(b"x" * 1024)
+
+            async def slow_send(message, f, size, filename, caption):
+                await asyncio.sleep(0.2)  # long enough for ticker ticks
+
+            update = fake_update("/get 1")
+            status = update.effective_message.reply_text.return_value
+            with mock.patch.object(bot, "extract_book_for_match",
+                                   return_value=(book, "100.fb2")), \
+                    mock.patch.object(bot, "_send_open_file", slow_send), \
+                    mock.patch.object(bot, "SEND_PROGRESS_SECONDS", 0.05):
+                await bot.pickfmt(update, SimpleNamespace(args=["1"]))
+
+            self.assertTrue(
+                update.effective_message.reply_text.await_args_list[0][0][0]
+                .startswith("Fetching book 1"))
+            edits = [c.args[0] for c in status.edit_text.await_args_list]
+            self.assertTrue(edits and edits[0].startswith("Sending ("), edits)
+            self.assertRegex(edits[-1], r"^Sending \(.*\)… \d+ s$")
+            self.assertGreater(len(edits), 1)  # the elapsed ticker kept it alive
+            status.delete.assert_awaited()
+            self.assertFalse(os.path.exists(book))  # the temp file is still cleaned up
+
+    async def test_conversion_status_names_the_format_and_is_removed_on_failure(self):
+        self.cache_one()
+        update = fake_update("/get 1 epub")
+        status = update.effective_message.reply_text.return_value
+        with mock.patch.object(bot, "extract_and_convert_to_format",
+                               return_value=(None, None)):
+            await bot.pickfmt(update, SimpleNamespace(args=["1", "epub"]))
+        self.assertTrue(
+            update.effective_message.reply_text.await_args_list[0][0][0]
+            .startswith("Converting to EPUB"))
+        self.assertIn("converted to EPUB",
+                      update.effective_message.reply_text.await_args[0][0])
+        status.delete.assert_awaited()
 
 
 class Access(unittest.IsolatedAsyncioTestCase):

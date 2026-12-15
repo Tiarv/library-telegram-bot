@@ -194,6 +194,9 @@ CHECK_CONFIRM_THRESHOLD = 20
 SEARCH_RESULTS_MESSAGE_DELAY_SECONDS = 2.0
 # Pause before the one retry of a failed result-list message.
 SEND_RETRY_DELAY_SECONDS = 5.0
+# Pause between elapsed-seconds updates of a /get status message: without
+# them a multi-hundred-MB send looks like the bot stopped working.
+SEND_PROGRESS_SECONDS = 10.0
 
 # Allowed /get target formats: the single-file formats calibre's ebook-convert
 # writes (it picks the writer by extension; no doc or html, and oeb is a folder).
@@ -1573,25 +1576,67 @@ async def _send_open_file(message, file, size: int, filename: str,
         UPLOAD_MEMORY_BUDGET.release(charge)
 
 
+@contextlib.asynccontextmanager
+async def _status_message(message, text: str):
+    """A short note that the request is being worked on, removed when it
+    is done: a big retrieval would otherwise be silent for the minutes a
+    multi-hundred-MB send takes."""
+    status = await message.reply_text(text)
+    try:
+        yield status
+    finally:
+        try:
+            await status.delete()
+        except TelegramError:
+            pass
+
+
+async def _elapsed_ticker(status, text):
+    """Add elapsed seconds to a status message while a long send runs."""
+    started = time.monotonic()
+    while True:
+        await asyncio.sleep(SEND_PROGRESS_SECONDS)
+        try:
+            await status.edit_text(text(seconds=int(time.monotonic() - started)))
+        except TelegramError:
+            pass  # progress is cosmetic
+
+
 async def _send_temp_file(message, path: str, filename: str, caption: str,
-                          fail_text: str) -> None:
+                          fail_text: str, status=None) -> None:
     """
     Upload a temp file as a document and delete it, whatever happens.
     Refuses what Telegram would reject as too big. The file is read in a
     worker thread (PTB would read a file object on the event loop and
     freeze every other user), and the send is retried once like every send.
+    With a `status` message it becomes "Sending (<size>)…" and gains the
+    elapsed seconds every SEND_PROGRESS_SECONDS while the send runs.
     """
+    ticker = None
     try:
         size = os.path.getsize(path)
         if size > TELEGRAM_DOC_LIMIT_BYTES:
             await message.reply_text(_too_big_text(size))
             return
+        if status is not None:
+            try:
+                await status.edit_text(t("get_status_send", size=format_mb(size)))
+            except TelegramError:
+                pass
+            ticker = asyncio.create_task(_elapsed_ticker(
+                status,
+                lambda seconds: t(
+                    "get_status_send_elapsed", size=format_mb(size), seconds=seconds
+                ),
+            ))
         with open(path, "rb") as f:
             await _send_open_file(message, f, size, filename, caption)
     except Exception as e:
         logger.error("Failed to send %s as %s: %s", path, filename, e)
         await message.reply_text(fail_text)
     finally:
+        if ticker is not None:
+            ticker.cancel()
         with contextlib.suppress(OSError):
             os.remove(path)
 
@@ -1630,63 +1675,71 @@ async def pickfmt(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     orig_format = orig_ext_raw.lstrip(".").lower()
 
     if not target_format or target_format == orig_format:
-        # Do not unpack and upload what Telegram will reject anyway: the
-        # size check runs inside the extraction, before anything is written.
-        try:
-            tmp_book_path, send_name = await asyncio.to_thread(
-                extract_book_for_match,
-                match,
-                TELEGRAM_DOC_LIMIT_BYTES,
+        async with _status_message(
+            message, t("get_status_fetch", index=index)
+        ) as status:
+            # Do not unpack and upload what Telegram will reject anyway: the
+            # size check runs inside the extraction, before anything is written.
+            try:
+                tmp_book_path, send_name = await asyncio.to_thread(
+                    extract_book_for_match,
+                    match,
+                    TELEGRAM_DOC_LIMIT_BYTES,
+                )
+            except BookTooBigError as e:
+                await message.reply_text(_too_big_text(e.size))
+                return
+
+            if not tmp_book_path:
+                await message.reply_text(t("extract_failed"))
+                return
+
+            await _send_temp_file(
+                message,
+                tmp_book_path,
+                send_name,
+                build_safe_caption(t("caption_original"), match),
+                t("send_failed"),
+                status=status,
             )
-        except BookTooBigError as e:
-            await message.reply_text(_too_big_text(e.size))
-            return
-
-        if not tmp_book_path:
-            await message.reply_text(t("extract_failed"))
-            return
-
-        await _send_temp_file(
-            message,
-            tmp_book_path,
-            send_name,
-            build_safe_caption(t("caption_original"), match),
-            t("send_failed"),
-        )
         return
 
     # Otherwise: convert to requested format. A request waiting for the lock
     # would hold one of the few update slots and stall every other user.
-    if CONVERT_LOCK.locked():
-        await message.reply_text(t("convert_busy"))
-        return
-    async with CONVERT_LOCK:
-        try:
-            tmp_out_path, send_name = await asyncio.to_thread(
-                extract_and_convert_to_format,
-                match,
-                target_format,
-                TELEGRAM_DOC_LIMIT_BYTES,
-            )
-        except BookTooBigError as e:
-            # The source alone is over the send limit: refuse before the
-            # conversion burns its five minutes of the only conversion slot.
-            # (A source under it can still convert into something too big;
-            # _send_temp_file catches that after the fact.)
-            await message.reply_text(_too_big_text(e.size))
+    async with _status_message(
+        message, t("get_status_convert", fmt=target_format.upper())
+    ) as status:
+        if CONVERT_LOCK.locked():
+            await message.reply_text(t("convert_busy"))
+            return
+        async with CONVERT_LOCK:
+            try:
+                tmp_out_path, send_name = await asyncio.to_thread(
+                    extract_and_convert_to_format,
+                    match,
+                    target_format,
+                    TELEGRAM_DOC_LIMIT_BYTES,
+                )
+            except BookTooBigError as e:
+                # The source alone is over the send limit: refuse before the
+                # conversion burns its five minutes of the only conversion slot.
+                # (A source under it can still convert into something too big;
+                # _send_temp_file catches that after the fact.)
+                await message.reply_text(_too_big_text(e.size))
+                return
+
+        if not tmp_out_path:
+            await message.reply_text(t("convert_failed", fmt=target_format.upper()))
             return
 
-    if not tmp_out_path:
-        await message.reply_text(t("convert_failed", fmt=target_format.upper()))
-        return
-
-    await _send_temp_file(
-        message,
-        tmp_out_path,
-        send_name,
-        build_safe_caption(t("caption_converted", fmt=target_format.upper()), match),
-        t("converted_send_failed", fmt=target_format.upper()),
-    )
+        await _send_temp_file(
+            message,
+            tmp_out_path,
+            send_name,
+            build_safe_caption(t("caption_converted", fmt=target_format.upper()), match),
+            t("converted_send_failed", fmt=target_format.upper()),
+            status=status,
+        )
 
 
 async def info_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
