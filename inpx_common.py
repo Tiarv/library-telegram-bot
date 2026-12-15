@@ -110,6 +110,14 @@ MAX_INPX_UNCOMPRESSED_BYTES = 4 * 1024**3  # decompressed index bytes in one INP
 MAX_INPX_LINE_BYTES = 256 * 1024           # one record line
 MAX_STRUCTURE_INFO_BYTES = 1024**2         # structure.info, decompressed
 MAX_STRUCTURE_INFO_FIELDS = 64             # columns one structure.info may declare
+# A search keeps every matching record (up to bot.MAX_MATCH_COLLECT, cached
+# for an hour), so a record is capped far below MAX_INPX_LINE_BYTES: the
+# longest real record (a Flibusta anthology, 2026-12) is ~6900 characters;
+# a padded one is refused at parse.
+MAX_RECORD_CHARS = 16384
+# Every query word is checked against every scanned line: words past this
+# many (after duplicates are dropped) are ignored.
+MAX_QUERY_TOKENS = 50
 
 # Caps on what any zip opened here (an INPX or a book container) may
 # declare, checked from the file tail before it is opened: zipfile
@@ -230,7 +238,9 @@ def tokenize_query(pattern: str) -> tuple[list[str], list[str]]:
     """
     positive: list[str] = []
     negative: list[str] = []
-    for tok in pattern.casefold().split():
+    for tok in dict.fromkeys(pattern.casefold().split()):
+        if len(positive) + len(negative) >= MAX_QUERY_TOKENS:
+            break
         if tok.startswith("-") and len(tok) > 1:
             negative.append(tok[1:])
         elif tok:
@@ -278,6 +288,8 @@ def parse_inpx_record(
       }
     or None on failure.
     """
+    if len(line) > MAX_RECORD_CHARS:
+        return None
     parts = split_record(line)
     if parts is None:
         return None
@@ -1142,10 +1154,10 @@ def sanitize_csv_cell(value: str) -> str:
     """
     Neutralise spreadsheet formula injection in CSV cells.
 
-    Cells that start with '=', '+', '-', '@' or a tab are prefixed with
-    an apostrophe so that Excel/LibreOffice/Sheets treat them as text.
+    Cells that start with '=', '+', '-', '@', a tab, CR or LF are prefixed
+    with an apostrophe so that Excel/LibreOffice/Sheets treat them as text.
     """
-    if value[:1] in ("=", "+", "-", "@", "\t"):
+    if value[:1] in ("=", "+", "-", "@", "\t", "\r", "\n"):
         return "'" + value
     return value
 

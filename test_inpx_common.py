@@ -103,6 +103,13 @@ class Records(unittest.TestCase):
         self.assertIsNone(ic.parse_inpx_record(RECORD.replace("\x04100\x041\x04", "\x04\x041\x04", 1)))
         self.assertIsNone(ic.parse_inpx_record(RECORD.replace("\x04fb2\x04", "\x04\x04")))
 
+    def test_padded_record_is_refused(self):
+        # Matches are kept whole for an hour: a padded record must not
+        # multiply a search's memory.
+        padded = RECORD.replace("\x04sf\x04", "\x04" + "x" * ic.MAX_RECORD_CHARS + "\x04", 1)
+        self.assertNotEqual(padded, RECORD)
+        self.assertIsNone(ic.parse_inpx_record(padded, folder_index=12))
+
     def test_extension_is_not_added_twice(self):
         rec = ic.parse_inpx_record(
             RECORD.replace("\x04100\x041\x04", "\x04book.FB2\x041\x04", 1), folder_index=12
@@ -137,6 +144,11 @@ class Text(unittest.TestCase):
             (["лем", "solaris", "-"], ["fb2"]),
         )
         self.assertEqual(ic.tokenize_query("-fb2"), ([], ["fb2"]))
+        # Duplicates are dropped and words past the cap ignored: each word
+        # is checked against every scanned line.
+        self.assertEqual(ic.tokenize_query("a " * 2048 + "-b " * 2048), (["a"], ["b"]))
+        many = " ".join(f"w{i}" for i in range(100))
+        self.assertEqual(len(ic.tokenize_query(many)[0]), ic.MAX_QUERY_TOKENS)
 
     def test_decode_utf8_then_cp1251(self):
         self.assertEqual(ic.decode_inpx_bytes("Лем".encode("utf-8")), "Лем")
@@ -145,6 +157,8 @@ class Text(unittest.TestCase):
     def test_csv_formula_cells_are_neutralised(self):
         self.assertEqual(ic.sanitize_csv_cell("=1+1"), "'=1+1")
         self.assertEqual(ic.sanitize_csv_cell("Solaris"), "Solaris")
+        self.assertEqual(ic.sanitize_csv_cell("\r=HYPERLINK(1)"), "'\r=HYPERLINK(1)")
+        self.assertEqual(ic.sanitize_csv_cell("\n=1"), "'\n=1")
 
     def test_generated_part_names_are_recognised(self):
         name = ic.catalog_part_name(1, "20260101T000000Z")

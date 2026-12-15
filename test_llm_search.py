@@ -163,6 +163,42 @@ class Loop(unittest.IsolatedAsyncioTestCase):
         world = FakeWorld([{"content": "См. www.phish.test/x"}])
         self.assertEqual((await world.run()).answer, "См.")
 
+    async def test_external_title_keeps_only_fetched_links(self):
+        # Telegram links URLs in the title line too: a fetched url field
+        # must not carry an invented link in its title.
+        world = FakeWorld(
+            [
+                call("fetch_page", {"url": "https://books.test/free"}),
+                call("finish", {"answer": "ok", "record_ids": [], "external": [
+                    {"title": "Free https://phish.test/x", "url": "https://books.test/free"},
+                    {"title": "tg://phish/bot", "url": "https://books.test/free"}]}),
+            ],
+            pages={"https://books.test/free": (200, {"content-type": "text/html"}, "<p>x</p>")},
+        )
+        self.assertEqual((await world.run()).external,
+                         [("Free", "https://books.test/free"),
+                          ("https://books.test/free", "https://books.test/free")])
+
+    async def test_tool_calls_past_the_per_turn_cap_are_not_run(self):
+        n = llm_search.MAX_TOOL_CALLS_PER_TURN + 3
+        calls = [{"id": f"c{i}", "type": "function", "function": {
+                     "name": "fetch_page", "arguments": json.dumps({"url": "https://books.test/free"})}}
+                 for i in range(n)]
+        world = FakeWorld(
+            [{"tool_calls": calls}, call("finish", {"answer": "ok", "record_ids": []})],
+            pages={"https://books.test/free": (200, {"content-type": "text/html"}, "<p>x</p>")},
+        )
+        await world.run()
+        self.assertEqual(len(world.page_requests), llm_search.MAX_TOOL_CALLS_PER_TURN)
+        outputs = world.tool_outputs()
+        self.assertEqual(len(outputs), n)  # every call still answered
+        self.assertTrue(outputs[-1].startswith("error: only"))
+
+    async def test_oversized_endpoint_answer_is_refused(self):
+        with mock.patch.object(llm_search, "LLM_MAX_RESPONSE_BYTES", 1000):
+            with self.assertRaises(llm_search.LLMError):
+                await FakeWorld([{"content": "x" * 2000}]).run()
+
     async def test_last_step_must_finish(self):
         cfg = llm_search.Config(**{**CFG.__dict__, "max_steps": 2})
         world = FakeWorld([

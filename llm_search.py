@@ -42,6 +42,8 @@ PAGE_MAX_BYTES = 1024 * 1024
 PAGE_MAX_CHARS = 8000
 PAGE_MAX_REDIRECTS = 3
 PAGE_TIMEOUT_SECONDS = 15
+LLM_MAX_RESPONSE_BYTES = 16 * 1024 * 1024  # one endpoint reply, decoded
+MAX_TOOL_CALLS_PER_TURN = 16  # the rest of a turn's calls are answered with an error
 
 SYSTEM_PROMPT = """\
 You help a user find books in a home library catalog: mostly Russian-language \
@@ -420,20 +422,29 @@ def describe_record(record_id: int, rec: dict) -> str:
 
 
 async def _post(client: httpx.AsyncClient, cfg: Config, path: str, body: dict) -> dict:
+    content = bytearray()
     try:
-        response = await client.post(
+        async with client.stream(
+            "POST",
             cfg.base_url.rstrip("/") + path,
             headers={"Authorization": f"Bearer {cfg.api_key}"},
             json=body,
             timeout=cfg.timeout_seconds,
-        )
+        ) as response:
+            # Streamed: a buffered read would take whatever size the endpoint sends.
+            async for chunk in response.aiter_bytes():
+                content += chunk
+                if len(content) > LLM_MAX_RESPONSE_BYTES:
+                    logger.warning("LLM endpoint answer is over %d bytes", LLM_MAX_RESPONSE_BYTES)
+                    raise LLMError(t("llm_bad_answer"))
     except httpx.HTTPError as e:
         raise LLMError(t("llm_no_connection", name=type(e).__name__)) from e
     if response.status_code != 200:
-        logger.warning("LLM endpoint answered %s: %s", response.status_code, response.text[:500])
+        logger.warning("LLM endpoint answered %s: %s", response.status_code,
+                       content[:500].decode("utf-8", "replace"))
         raise LLMError(t("llm_http_error", status=response.status_code))
     try:
-        data = response.json()
+        data = json.loads(content)
     except ValueError as e:
         raise LLMError(t("llm_bad_answer")) from e
     if not isinstance(data, dict):
@@ -633,7 +644,9 @@ async def run(
         external = []
         for item in args.get("external") or []:
             if isinstance(item, dict) and isinstance(item.get("url"), str) and item["url"] in fetched:
-                external.append((str(item.get("title") or item["url"]), item["url"]))
+                # Telegram links URLs in the title too: same provenance rule as the answer.
+                title = _verified_text(str(item.get("title") or ""), fetched).strip()
+                external.append((title or item["url"], item["url"]))
         return Result(_verified_text(answer, fetched).strip(), picked[:MAX_PICKS],
                       external[:MAX_EXTERNAL], max(0, len(picked) - MAX_PICKS), usage)
 
@@ -649,7 +662,12 @@ async def run(
             fetched.update((url, url.replace("?utm_source=openai", "").replace("&utm_source=openai", "")))
         if not turn.calls:
             return Result(_verified_text(turn.text, fetched).strip(), usage=usage)
-        for call_id, name, arguments in turn.calls:
+        for n, (call_id, name, arguments) in enumerate(turn.calls):
+            if n >= MAX_TOOL_CALLS_PER_TURN and name != "finish":
+                # Every call still needs an output, or the endpoint rejects the next turn.
+                conversation.tool_output(
+                    call_id, f"error: only {MAX_TOOL_CALLS_PER_TURN} tool calls run per turn")
+                continue
             try:
                 args = json.loads(arguments or "{}")
                 if not isinstance(args, dict):
