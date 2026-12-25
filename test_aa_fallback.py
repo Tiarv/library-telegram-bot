@@ -87,6 +87,16 @@ class Fetch(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "Transfer timed out"):
                 aa_fallback.fetch(self.job)
 
+    def test_a_timeout_dump_becomes_a_readable_reason(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(aa_fallback, "DOWNLOADS", tmp), \
+                mock.patch.object(aa_fallback, "_run_swarmholler", return_value=completed(
+                    stderr="usage: swarmholler\nswarmholler: error: Command "
+                           "'[aria2c, --select-file=1419, …]' timed out after 600 seconds",
+                    returncode=2)):
+            with self.assertRaisesRegex(RuntimeError, "did not finish in time"):
+                aa_fallback.fetch(self.job)
+
     def test_a_book_fetched_before_is_returned_not_an_error(self):
         with tempfile.TemporaryDirectory() as tmp:
             book = os.path.join(tmp, f"{MD5}.epub")

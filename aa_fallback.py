@@ -133,8 +133,14 @@ def fetch(job: dict) -> str:
     if already and os.path.isfile(already[1]):
         return already[1]
     if proc.returncode != 0:
-        reason = (proc.stderr or "").strip().splitlines()
-        raise RuntimeError((reason[-1] if reason else f"exit code {proc.returncode}")[-300:])
+        lines = [l for l in (proc.stderr or "").splitlines() if l.strip()]
+        reason = (lines[-1] if lines else f"exit code {proc.returncode}")
+        reason = reason.removeprefix("swarmholler: error: ").strip()
+        if "timed out after" in reason:
+            # argparse echoes the whole timed-out command; the user needs
+            # the fact, not the argv dump.
+            reason = "the transfer did not finish in time"
+        raise RuntimeError(reason[-300:] or f"exit code {proc.returncode}")
     line = next((l for l in proc.stdout.splitlines() if l.startswith("Verified ")), "")
     path = line[len("Verified "):].strip()
     if not path or not os.path.isfile(path):
