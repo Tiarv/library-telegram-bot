@@ -54,12 +54,30 @@ class Search(unittest.TestCase):
         self.assertEqual(hits[1]["source_id"], "zlib:9")
         self.assertEqual(len(hits[1]["title"]), 200)
 
-    def test_the_query_is_passed_verbatim(self):
+    def test_the_query_keeps_the_bots_rules_on_a_word_engine(self):
+        # stems need the FTS prefix star, '-word' must not reach the engine
+        # as a positive token, and a negative-only query answers nothing
         with mock.patch.object(aa_fallback, "_run_swarmholler",
                                return_value=completed(stdout="[]")) as run:
-            self.assertEqual(aa_fallback.search("  Lem Solaris  "), [])
+            aa_fallback.search("Лем solaris* -russian")
         run.assert_called_once_with(
-            ["--json", "-n", str(aa_fallback.RESULTS_PER_QUERY), "Lem Solaris"], 120)
+            ["--json", "-n", str(aa_fallback.RESULTS_PER_QUERY), "лем* solaris*"], 120)
+        with mock.patch.object(aa_fallback, "_run_swarmholler",
+                               return_value=completed(stdout="[]")) as run:
+            self.assertEqual(aa_fallback.search("-only -negatives"), [])
+        run.assert_not_called()
+
+    def test_negative_words_exclude_hits(self):
+        rows = [
+            {"md5": MD5, "source_id": "zlib:1", "btih": "x",
+             "title": "Solaris", "author": "Lem, Stanislaw"},
+            {"md5": "e" * 32, "source_id": "zlib:2", "btih": "x",
+             "title": "Solaris", "author": "Lem, Stanislaw (Russian edition)"},
+        ]
+        with mock.patch.object(aa_fallback, "_run_swarmholler",
+                               return_value=completed(stdout=json.dumps(rows))):
+            hits = aa_fallback.search("solaris -russian")
+        self.assertEqual([h["md5"] for h in hits], [MD5])
 
 
 class Fetch(unittest.TestCase):

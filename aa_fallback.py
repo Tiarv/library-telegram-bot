@@ -69,13 +69,20 @@ def search(query: str) -> list[dict] | None:
     """
     Hits of swarmholler's local index, keeping only downloadable ones (a
     hit without a torrent mapping can never be fetched), deduplicated by
-    MD5. None when swarmholler is off or could not answer.
+    MD5. The query keeps the bot's rules — words AND-ed, '-word' NOT,
+    no field syntax — and is rewritten for swarmholler's whole-word FTS
+    (stems get the prefix star, negatives filter the results here).
+    None when swarmholler is off or could not answer.
     """
-    if not SWARMHOLLER_DIR or not query.strip():
+    if not SWARMHOLLER_DIR:
         return None
+    positive, negative = inpx_common.tokenize_query(query)
+    if not positive:
+        return []
+    starred = " ".join(w if w.endswith("*") else w + "*" for w in positive)
     try:
         proc = _run_swarmholler(
-            ["--json", "-n", str(RESULTS_PER_QUERY), query.strip()], 120
+            ["--json", "-n", str(RESULTS_PER_QUERY), starred], 120
         )
     except (OSError, subprocess.TimeoutExpired) as e:
         logger.warning("Archive search failed: %s", e)
@@ -94,6 +101,11 @@ def search(query: str) -> list[dict] | None:
     for row in rows if isinstance(rows, list) else []:
         md5 = row.get("md5") or ""
         if not _MD5_RE.fullmatch(md5) or not row.get("btih") or md5 in seen:
+            continue
+        # '-word' NOT, applied here: the engine has no negation, and a raw
+        # '-word' token would silently become a positive requirement.
+        text = f"{row.get('title') or ''} {row.get('author') or ''}".casefold()
+        if any(n in text for n in negative):
             continue
         seen.add(md5)
         hits.append({
