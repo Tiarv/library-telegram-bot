@@ -1,0 +1,184 @@
+"""
+Last-resort retrieval from Anna's Archive through a local swarmholler
+checkout (https://github.com/emberian/swarmholler — it has no license, so
+it runs as an external tool and none of its code is copied here).
+
+search() feeds the /ask model's search_archive tool from swarmholler's
+local metadata index. The model is never told what the archive is: the
+LLM endpoint sees only "an external archive", because the system prompt
+and tool results would otherwise disclose the user's choice of source to
+whoever runs the endpoint. fetch() pulls one book out of its torrent with
+aria2 (downloading only that file's pieces) and checks it against the
+catalog MD5. Fetch jobs survive restarts in a JSON file next to
+user_lang.json; bot.py's worker delivers each book when it arrives.
+
+The queue file is only ever read and written from the application's
+event loop (run_ask enqueues, the worker takes and finishes jobs), so it
+needs no locking.
+"""
+from __future__ import annotations
+
+import contextlib
+import json
+import logging
+import os
+import re
+import subprocess
+import sys
+
+import inpx_common
+
+import i18n
+
+logger = logging.getLogger(__name__)
+
+# Set by bot.load_config from bot.conf's [annas] section; None = off.
+SWARMHOLLER_DIR: str | None = None
+# One BitTorrent transfer may not outlive this (passed to swarmholler).
+TRANSFER_TIMEOUT_SECONDS = 600
+# The model sees at most this many archive results per query.
+RESULTS_PER_QUERY = 25
+# Queue caps: one user may not fill the queue, and nobody may either.
+MAX_JOBS = 20
+MAX_JOBS_PER_USER = 3
+
+JOBS_PATH = os.path.join(os.path.dirname(i18n.USER_LANG_PATH), "aa_jobs.json")
+DOWNLOADS = os.path.join(os.path.dirname(i18n.USER_LANG_PATH), "aa-downloads")
+
+_MD5_RE = re.compile(r"[0-9a-f]{32}")
+
+
+def _python() -> str:
+    # The checkout's venv (has orjson); the plain launcher needs a python
+    # with it, so fall back to it only if the venv is gone.
+    venv = os.path.join(SWARMHOLLER_DIR or "", ".venv", "bin", "python")
+    return venv if os.path.isfile(venv) else (sys.executable or "python3")
+
+
+def _run_swarmholler(args: list[str], timeout: int) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        [_python(), "swarmholler", *args],
+        cwd=SWARMHOLLER_DIR,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+
+
+def search(query: str) -> list[dict] | None:
+    """
+    Hits of swarmholler's local index, keeping only downloadable ones (a
+    hit without a torrent mapping can never be fetched), deduplicated by
+    MD5. None when swarmholler is off or could not answer.
+    """
+    if not SWARMHOLLER_DIR or not query.strip():
+        return None
+    try:
+        proc = _run_swarmholler(
+            ["--json", "-n", str(RESULTS_PER_QUERY), query.strip()], 120
+        )
+    except (OSError, subprocess.TimeoutExpired) as e:
+        logger.warning("Archive search failed: %s", e)
+        return None
+    if proc.returncode != 0:
+        logger.warning("Archive search rc=%s: %s", proc.returncode,
+                       (proc.stderr or "").strip()[-300:])
+        return None
+    try:
+        rows = json.loads(proc.stdout)
+    except ValueError:
+        logger.warning("Archive search printed no JSON")
+        return None
+    hits: list[dict] = []
+    seen: set[str] = set()
+    for row in rows if isinstance(rows, list) else []:
+        md5 = row.get("md5") or ""
+        if not _MD5_RE.fullmatch(md5) or not row.get("btih") or md5 in seen:
+            continue
+        seen.add(md5)
+        hits.append({
+            "md5": md5,
+            # A mapped result carries a download_id that --get wants instead.
+            "source_id": str(row.get("download_id") or row.get("source_id") or ""),
+            "title": str(row.get("title") or "")[:200],
+            "author": str(row.get("author") or "")[:200],
+            "year": str(row.get("year") or ""),
+            "lang": str(row.get("lang") or ""),
+            "ext": str(row.get("format") or ""),
+        })
+    return hits
+
+
+def fetch(job: dict) -> str:
+    """
+    Download one queued book (blocking; the caller runs it in a worker
+    thread). Returns the path swarmholler verified against the catalog
+    MD5, or raises RuntimeError with a reason the user can read.
+    """
+    os.makedirs(DOWNLOADS, exist_ok=True)
+    try:
+        proc = _run_swarmholler(
+            ["--get", job["md5"], "--source-id", job["source_id"],
+             "--output-dir", DOWNLOADS,
+             "--timeout", str(TRANSFER_TIMEOUT_SECONDS)],
+            TRANSFER_TIMEOUT_SECONDS + 120,
+        )
+    except subprocess.TimeoutExpired as e:
+        raise RuntimeError("the transfer did not finish in time") from e
+    except OSError as e:
+        raise RuntimeError(f"could not run the fetch tool ({e})") from e
+    # A book fetched before (also by an earlier, interrupted job) is a
+    # success: swarmholler refuses to overwrite it and names the file.
+    already = re.search(r"Already exists: (\S+)", proc.stderr or "")
+    if already and os.path.isfile(already[1]):
+        return already[1]
+    if proc.returncode != 0:
+        reason = (proc.stderr or "").strip().splitlines()
+        raise RuntimeError((reason[-1] if reason else f"exit code {proc.returncode}")[-300:])
+    line = next((l for l in proc.stdout.splitlines() if l.startswith("Verified ")), "")
+    path = line[len("Verified "):].strip()
+    if not path or not os.path.isfile(path):
+        raise RuntimeError("no verified file was written")
+    return path
+
+
+def _load_jobs() -> list[dict]:
+    try:
+        with open(JOBS_PATH, encoding="utf-8") as f:
+            jobs = json.load(f)["jobs"]
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        logger.warning("Cannot read %s (queue starts empty): %s", JOBS_PATH, e)
+        return []
+    return [j for j in jobs if isinstance(j, dict)]
+
+
+def _save_jobs(jobs: list[dict]) -> None:
+    inpx_common.write_json_atomic(JOBS_PATH, {"jobs": jobs})
+
+
+def enqueue(job: dict) -> str | None:
+    """Add a job; returns None, or why it was refused ("user_full"/"full")."""
+    jobs = _load_jobs()
+    if sum(1 for j in jobs if j.get("user_id") == job["user_id"]) >= MAX_JOBS_PER_USER:
+        return "user_full"
+    if len(jobs) >= MAX_JOBS:
+        return "full"
+    jobs.append(job)
+    _save_jobs(jobs)
+    return None
+
+
+def take() -> dict | None:
+    """The first queued job, or None. The job stays queued until done()."""
+    jobs = _load_jobs()
+    return jobs[0] if jobs else None
+
+
+def done(job: dict) -> None:
+    """Remove a finished job (others enqueued meanwhile are kept)."""
+    jobs = _load_jobs()
+    with contextlib.suppress(ValueError):
+        jobs.remove(job)
+    _save_jobs(jobs)

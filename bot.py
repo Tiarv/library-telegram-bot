@@ -22,6 +22,7 @@ import i18n
 import inpx_common
 import llm_search
 import search_index
+import aa_fallback
 from telegram.error import BadRequest, NetworkError, RetryAfter, TelegramError
 from telegram import (
     BotCommand,
@@ -437,12 +438,14 @@ def load_config() -> None:
         )
 
     LLM_CONFIG = load_llm_config(section.parser)
+    aa_fallback.SWARMHOLLER_DIR = load_annas_config(section.parser)
 
     logger.info(
-        "Config loaded: %d allowed users, %d INPX files, /ask %s",
+        "Config loaded: %d allowed users, %d INPX files, /ask %s, archive fallback %s",
         len(ALLOWED_USER_IDS),
         len(INPX_FILES),
         f"via {LLM_CONFIG.model}" if LLM_CONFIG else "off",
+        "on" if aa_fallback.SWARMHOLLER_DIR else "off",
     )
 
 
@@ -497,6 +500,28 @@ def load_llm_config(cfg) -> llm_search.Config | None:
     if config.web_search and config.api != "responses":
         raise RuntimeError("web_search in [llm] section needs api = responses")
     return config
+
+
+def load_annas_config(cfg) -> str | None:
+    """The optional [annas] section: a local swarmholler checkout that gives
+    /ask's model a second, lower-priority search and the bot a background
+    BitTorrent fetch for its picks. Without it /ask knows nothing of it."""
+    if not cfg.has_section("annas"):
+        return None
+    directory = cfg["annas"].get("swarmholler_dir", "").strip()
+    if not directory:
+        return None
+    if not os.path.isfile(os.path.join(directory, "swarmholler")):
+        raise RuntimeError(
+            f"[annas] swarmholler_dir is not a swarmholler checkout: {directory}"
+        )
+    timeout = cfg["annas"].getint(
+        "timeout_seconds", fallback=aa_fallback.TRANSFER_TIMEOUT_SECONDS
+    )
+    if timeout <= 0:
+        raise RuntimeError("timeout_seconds in [annas] section must be > 0")
+    aa_fallback.TRANSFER_TIMEOUT_SECONDS = timeout
+    return directory
 
 
 def _parse_prices(raw: str) -> tuple[float, ...] | None:
@@ -1437,7 +1462,9 @@ async def run_ask(message, key: tuple[int, int] | None, request: str) -> None:
             async with asyncio.timeout(LLM_CONFIG.timeout_seconds):
                 async with httpx.AsyncClient() as client:
                     result = await llm_search.run(
-                        request[:LLM_MAX_REQUEST_CHARS], LLM_CONFIG, client, _ask_search, progress
+                        request[:LLM_MAX_REQUEST_CHARS], LLM_CONFIG, client,
+                        _ask_search, progress,
+                        aa_fallback.search if aa_fallback.SWARMHOLLER_DIR else None,
                     )
         except TimeoutError:
             await message.reply_text(t("ask_timeout"))
@@ -1474,6 +1501,8 @@ async def run_ask(message, key: tuple[int, int] | None, request: str) -> None:
             # Like an empty /find: typed /get n must not reach back into an older search.
             MATCH_CACHE.pop(key, None)
         await send_long_text(message, text)
+        if result.annas:
+            await _aa_queue_picked(message, key, result.annas)
         if result.records:
             search_id = secrets.token_hex(4)
             _cache_matches(key, (result.records, False, search_id))
@@ -1497,6 +1526,118 @@ async def ask_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await message.reply_text(t("ask_usage"))
         return
     await run_ask(message, _cache_key_from_update(update), request)
+
+
+# Set by the Anna's Archive worker (see aa_worker) so enqueues can wake it.
+AA_WAKE: asyncio.Event | None = None
+
+
+async def _aa_queue_picked(message, key: tuple[int, int], records: list[dict]) -> None:
+    """Queue the archive records the model picked; tell the user what to expect."""
+    queued = full = 0
+    for rec in records:
+        refused = aa_fallback.enqueue({
+            "md5": rec.get("md5") or "",
+            "source_id": rec.get("source_id") or "",
+            "title": rec.get("title") or rec.get("md5") or "",
+            "author": rec.get("author") or "",
+            "ext": (rec.get("ext") or "").lstrip(".").lower(),
+            "chat_id": key[0],
+            "user_id": key[1],
+        })
+        if refused:
+            full += 1
+        else:
+            queued += 1
+    if queued:
+        if AA_WAKE is not None:
+            AA_WAKE.set()
+        await message.reply_text(t("aa_queued", count=queued))
+    if full:
+        await message.reply_text(t("aa_queue_full"))
+
+
+async def aa_worker(application: Application) -> None:
+    """Fetch queued Anna's Archive books one at a time, forever."""
+    global AA_WAKE
+    AA_WAKE = asyncio.Event()
+    while True:
+        job = aa_fallback.take()
+        if job is None:
+            await AA_WAKE.wait()
+            AA_WAKE.clear()
+            continue
+        try:
+            await _aa_run_job(application.bot, job)
+        except asyncio.CancelledError:
+            raise  # the job stays queued; the next start retries it
+        except Exception:
+            logger.exception("Anna's Archive job crashed")
+        else:
+            aa_fallback.done(job)
+
+
+async def _aa_run_job(bot, job: dict) -> None:
+    """One queued book: fetch it, then deliver it in the user's language."""
+    chat_id, user_id = job["chat_id"], job["user_id"]
+    title = job.get("title") or job.get("md5") or "book"
+    token = i18n.LANG.set(i18n.USER_LANG.get(user_id, i18n.DEFAULT_LANG))
+    try:
+        await bot.send_message(chat_id, t("aa_fetching", title=title))
+        try:
+            path = await asyncio.to_thread(aa_fallback.fetch, job)
+        except RuntimeError as e:
+            await bot.send_message(chat_id, t("aa_failed", title=title, reason=str(e)))
+            return
+        try:
+            await _aa_send_file(bot, chat_id, job, path)
+        finally:
+            # The md5-named file is a cache; a later request just refetches.
+            with contextlib.suppress(OSError):
+                os.remove(path)
+    finally:
+        i18n.LANG.reset(token)
+
+
+async def _aa_send_file(bot, chat_id: int, job: dict, path: str) -> None:
+    title = job.get("title") or "book"
+    ext = (job.get("ext") or "").lstrip(".").lower()
+    size = os.path.getsize(path)
+    if size > TELEGRAM_DOC_LIMIT_BYTES:
+        await bot.send_message(chat_id, t("aa_failed", title=title,
+                                          reason=_too_big_text(size)))
+        return
+    # A big book can arrive while /get holds the upload budget: wait like a
+    # patient request instead of failing a transfer that took minutes.
+    charge = None
+    for _ in range(20):  # ~10 minutes
+        charge = UPLOAD_MEMORY_BUDGET.try_reserve(size)
+        if charge is not None:
+            break
+        await asyncio.sleep(30)
+    if charge is None:
+        await bot.send_message(chat_id, t("aa_failed", title=title,
+                                          reason=t("upload_busy")))
+        return
+    try:
+        with open(path, "rb") as f:
+            data = await asyncio.to_thread(f.read)
+        filename = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "_", title).strip() or job["md5"]
+        if ext and not filename.endswith("." + ext):
+            filename += "." + ext
+        caption = build_safe_caption(
+            t("caption_annas"),
+            {"author": job.get("author") or "", "title": title, "ext": ext},
+        )
+        try:
+            await _send_with_one_retry(lambda: bot.send_document(
+                chat_id=chat_id, document=data, filename=filename, caption=caption))
+        except TelegramError:
+            with contextlib.suppress(TelegramError):
+                await bot.send_message(chat_id, t("aa_failed", title=title,
+                                                  reason=t("send_failed")))
+    finally:
+        UPLOAD_MEMORY_BUDGET.release(charge)
 
 
 async def ask_llm_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -2176,6 +2317,9 @@ async def post_init(application: Application) -> None:
     global BOT_USERNAME
     me = await application.bot.get_me()
     BOT_USERNAME = me.username
+
+    if aa_fallback.SWARMHOLLER_DIR:
+        application.create_task(aa_worker(application))
 
 
 class _Whitelisted(filters.MessageFilter):

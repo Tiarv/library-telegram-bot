@@ -50,3 +50,15 @@ search_results_message_delay_seconds = 2.0
 # per 1000 web searches, to log each request's estimated cost next to its
 # token counts. gpt-5.6-luna with web search:
 #prices = 0.20, 0.02, 1.20, 10
+
+# Optional: last-resort retrieval from Anna's Archive through a local
+# swarmholler checkout (github.com/emberian/swarmholler — unlicensed, so
+# it runs as an external tool; build its indexes separately, see its GUIDE).
+# /ask's model gets a second, lower-priority search over the archive (it is
+# never told what the archive is) and can queue single books for a
+# background BitTorrent fetch (aria2); the bot sends each book when it
+# arrives. Transfers expose this server's IP to the torrent's swarm.
+# Without the section, /ask knows nothing of it.
+#[annas]
+#swarmholler_dir = /var/lib/library-telegram-bot/swarmholler
+#timeout_seconds = 600

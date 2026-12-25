@@ -1673,7 +1673,7 @@ class Ask(unittest.IsolatedAsyncioTestCase):
         status = SimpleNamespace(edit_text=mock.AsyncMock(), delete=mock.AsyncMock())
         message.reply_text.return_value = status
 
-        async def slow_run(request, cfg, client, search, progress):
+        async def slow_run(request, cfg, client, search, progress, annas_search=None):
             await progress("🔎 Ищу в каталоге: лем")
             await asyncio.sleep(0.05)  # a few ticks while the model "thinks"
             await progress("🔎 Ищу в каталоге: уир")
@@ -1735,6 +1735,129 @@ class Ask(unittest.IsolatedAsyncioTestCase):
             await bot.ask_llm_callback(update, None)
         self.assertIn("out of date", update.effective_message.reply_text.await_args[0][0])
 
+
+
+class AnnasArchive(unittest.IsolatedAsyncioTestCase):
+    HIT = {"md5": "0123456789abcdef0123456789abcdef", "source_id": "zlib:1",
+           "title": "Solaris", "author": "Lem,Stanislaw", "ext": "epub"}
+
+    def setUp(self):
+        for patcher in (
+            mock.patch.object(bot, "LLM_CONFIG", LLM),
+            mock.patch.object(bot, "ALLOWED_USER_IDS", {1}),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_config_section(self):
+        import configparser
+
+        def parse(text):
+            cfg = configparser.ConfigParser(interpolation=None)
+            cfg.read_string(text)
+            return bot.load_annas_config(cfg)
+
+        self.assertIsNone(parse("[bot]\n"))
+        self.assertIsNone(parse("[annas]\n"))  # present but empty: off
+        with self.assertRaisesRegex(RuntimeError, "not a swarmholler checkout"):
+            parse("[annas]\nswarmholler_dir = /definitely/not/here\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            open(os.path.join(tmp, "swarmholler"), "w").close()
+            self.assertEqual(parse(f"[annas]\nswarmholler_dir = {tmp}\n"), tmp)
+            with self.assertRaisesRegex(RuntimeError, "must be > 0"):
+                parse(f"[annas]\nswarmholler_dir = {tmp}\ntimeout_seconds = 0\n")
+            self.assertEqual(
+                parse(f"[annas]\nswarmholler_dir = {tmp}\ntimeout_seconds = 900\n"), tmp)
+            self.assertEqual(bot.aa_fallback.TRANSFER_TIMEOUT_SECONDS, 900)
+
+    async def test_ask_queues_picked_archive_hits(self):
+        update = fake_update("/ask x")
+        update.effective_message.reply_text.return_value = SimpleNamespace(
+            edit_text=mock.AsyncMock(), delete=mock.AsyncMock())
+        result = bot.llm_search.Result("ok", annas=[self.HIT])
+        wake = asyncio.Event()
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(bot.aa_fallback, "JOBS_PATH",
+                                  os.path.join(tmp, "jobs.json")), \
+                mock.patch.object(bot.aa_fallback, "SWARMHOLLER_DIR", "/sw"), \
+                mock.patch.object(bot, "AA_WAKE", wake), \
+                mock.patch.object(bot.llm_search, "run", return_value=result) as run, \
+                mock.patch.object(bot, "send_long_text"), \
+                mock.patch.object(bot, "send_matches_list"):
+            await bot.ask_cmd(update, SimpleNamespace(args=["x"]))
+            self.assertIs(run.await_args[0][5], bot.aa_fallback.search)
+            self.assertTrue(wake.is_set())  # the worker is woken
+            job = bot.aa_fallback.take()
+            self.assertEqual((job["md5"], job["source_id"], job["chat_id"],
+                              job["user_id"], job["ext"]),
+                             (self.HIT["md5"], "zlib:1", 1, 1, "epub"))
+        self.assertIn("Queued 1 book",
+                      update.effective_message.reply_text.await_args[0][0])
+
+    async def test_ask_without_the_tool_passes_no_archive_search(self):
+        update = fake_update("/ask x")
+        update.effective_message.reply_text.return_value = SimpleNamespace(
+            edit_text=mock.AsyncMock(), delete=mock.AsyncMock())
+        result = bot.llm_search.Result("ok")
+        with mock.patch.object(bot.aa_fallback, "SWARMHOLLER_DIR", None), \
+                mock.patch.object(bot.llm_search, "run", return_value=result) as run, \
+                mock.patch.object(bot, "send_long_text"):
+            await bot.ask_cmd(update, SimpleNamespace(args=["x"]))
+        self.assertIsNone(run.await_args[0][5])
+
+    async def test_worker_fetches_delivers_and_frees_the_job(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            book = os.path.join(tmp, "book.epub")
+            with open(book, "wb") as f:
+                f.write(b"book")
+            fake_bot = SimpleNamespace(send_message=mock.AsyncMock(),
+                                       send_document=mock.AsyncMock())
+            with mock.patch.object(bot.aa_fallback, "JOBS_PATH",
+                                   os.path.join(tmp, "jobs.json")), \
+                    mock.patch.object(bot.aa_fallback, "DOWNLOADS", tmp), \
+                    mock.patch.object(bot.aa_fallback, "fetch", return_value=book), \
+                    mock.patch.object(bot, "AA_WAKE", None):
+                bot.aa_fallback.enqueue({**self.HIT, "title": "Solaris",
+                                         "author": "Lem", "chat_id": 1, "user_id": 1})
+                worker = asyncio.create_task(
+                    bot.aa_worker(SimpleNamespace(bot=fake_bot)))
+                for _ in range(100):  # until the worker delivers
+                    if fake_bot.send_document.await_count:
+                        break
+                    await asyncio.sleep(0.01)
+                worker.cancel()
+                await asyncio.gather(worker, return_exceptions=True)
+            self.assertIsNone(bot.aa_fallback.take())  # job finished and removed
+            self.assertFalse(os.path.exists(book))     # the cache file is cleaned up
+            sent = fake_bot.send_document.await_args
+            self.assertEqual(sent.kwargs["filename"], "Solaris.epub")
+            self.assertEqual(sent.kwargs["document"], b"book")
+            self.assertIn("from Anna's Archive", sent.kwargs["caption"])
+            self.assertIn("Fetching from Anna's Archive",
+                          fake_bot.send_message.await_args_list[0][0][1])
+
+    async def test_worker_tells_the_user_when_a_fetch_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_bot = SimpleNamespace(send_message=mock.AsyncMock(),
+                                       send_document=mock.AsyncMock())
+            with mock.patch.object(bot.aa_fallback, "JOBS_PATH",
+                                   os.path.join(tmp, "jobs.json")), \
+                    mock.patch.object(bot.aa_fallback, "fetch",
+                                      side_effect=RuntimeError("Transfer timed out.")), \
+                    mock.patch.object(bot, "AA_WAKE", None):
+                bot.aa_fallback.enqueue({**self.HIT, "chat_id": 1, "user_id": 1})
+                worker = asyncio.create_task(
+                    bot.aa_worker(SimpleNamespace(bot=fake_bot)))
+                for _ in range(100):
+                    if fake_bot.send_message.await_count >= 2:
+                        break
+                    await asyncio.sleep(0.01)
+                worker.cancel()
+                await asyncio.gather(worker, return_exceptions=True)
+            self.assertIsNone(bot.aa_fallback.take())
+            self.assertIn("Could not fetch",
+                          fake_bot.send_message.await_args_list[-1][0][1])
+            fake_bot.send_document.assert_not_awaited()
 
 
 class Languages(unittest.IsolatedAsyncioTestCase):

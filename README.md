@@ -117,6 +117,23 @@ Settings worth knowing:
 
 The request, and the catalog records the model looks at, are sent to the endpoint.
 
+## Anna's Archive fallback (optional)
+
+With an `[annas]` section pointing at a local [swarmholler](https://github.com/emberian/swarmholler)
+checkout (run as an external tool; build its indexes per its GUIDE — `aria2`
+needed for transfers), `/ask`'s model gets a second, lower-priority search
+over Anna's Archive metadata. The model is never told what the source is:
+the endpoint only sees "an external archive". When the catalog clearly lacks
+a book, the model may pick archive results; each pick is queued (jobs survive
+restarts, capped per user) and fetched in the background over BitTorrent —
+aria2 downloads only that file's pieces from the containing torrent and the
+result is checked against the catalog MD5. The bot sends the book whenever
+it arrives, or reports why it could not be fetched. This is slow (minutes to
+the transfer timeout) and best-effort: a catalog hit can outlive every seed.
+Transfers expose the server's IP to the torrent's swarm. The archive's
+coverage ends with its pinned snapshots (Z-Library through August 2023 for
+the default indexes); there is nothing to refresh on a schedule.
+
 
 ## Installation:
 

@@ -105,6 +105,22 @@ results. The catalog stays your only source of records: search it for \
 every book you find on the web.\
 """
 
+# Added to the instructions when the model gets the external-archive search
+# (bot.conf [annas]). The archive is deliberately not named: the system
+# prompt is sent to the LLM endpoint, and it is not the endpoint's business
+# which sources the user pulls books from.
+ARCHIVE_PROMPT = """
+- search_archive(queries): the same word search over a large external \
+book archive with far wider coverage than the catalog. The catalog stays \
+the first choice: search it first, and query the archive only for a book \
+or edition the catalog clearly lacks. A file found in the archive is \
+fetched in the background after your answer — slowly, and only if a peer \
+still shares it — so say that in the answer, and put the ids of the \
+archive results you recommend (their lines end with "external archive") \
+into finish.archive_ids, never into record_ids. Each pick starts a \
+separate slow transfer: recommend only what the user actually asked for.\
+"""
+
 TOOLS = [
     {
         "type": "function",
@@ -158,12 +174,44 @@ TOOLS = [
                             "required": ["title", "url"],
                         },
                     },
+                    "archive_ids": {
+                        "type": "array",
+                        "items": {"type": "integer"},
+                        "description": "Ids of external archive results to fetch "
+                                       "in the background, never instead of record_ids.",
+                    },
                 },
                 "required": ["answer", "record_ids"],
             },
         },
     },
 ]
+
+# The external-archive search (see ARCHIVE_PROMPT): same query shape as
+# search_catalog, offered to the model only when bot.py passes the callable.
+ARCHIVE_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "search_archive",
+        "description": "Keyword search in a large external book archive "
+                       "beyond this library. Result lines: "
+                       "id | author | title | year | lang | format | external archive.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "queries": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Each query: words that must all occur; '-word' excludes.",
+                }
+            },
+            "required": ["queries"],
+        },
+    },
+}
+
+# How many archive records one answer may queue for a background fetch.
+MAX_ARCHIVE_PICKS = 5
 
 
 @dataclass
@@ -213,6 +261,9 @@ class Result:
     records: list[dict] = field(default_factory=list)
     external: list[tuple[str, str]] = field(default_factory=list)  # (title, url)
     dropped: int = 0  # picks left out of `records` by MAX_PICKS
+    # External-archive picks queued for a background fetch (bot.py delivers
+    # them whenever they arrive); capped by MAX_ARCHIVE_PICKS.
+    annas: list[dict] = field(default_factory=list)
     usage: Usage = field(default_factory=Usage)
 
 
@@ -421,6 +472,15 @@ def describe_record(record_id: int, rec: dict) -> str:
     return f"{record_id} | " + " | ".join(columns)
 
 
+def describe_archive_record(record_id: int, hit: dict) -> str:
+    """One line per external-archive hit, deliberately not naming the
+    archive (see ARCHIVE_PROMPT)."""
+    columns = [hit.get("author", ""), hit.get("title", ""),
+               hit.get("year", ""), hit.get("lang", ""), hit.get("ext", "")]
+    return (f"{record_id} | " + " | ".join(c[:120] for c in columns)
+            + " | external archive")
+
+
 async def _post(client: httpx.AsyncClient, cfg: Config, path: str, body: dict) -> dict:
     content = bytearray()
     try:
@@ -465,16 +525,17 @@ class Turn(NamedTuple):
 class _ChatCompletions:
     """The conversation as /chat/completions keeps it: resent whole every turn."""
 
-    def __init__(self, cfg: Config, request: str):
+    def __init__(self, cfg: Config, request: str, tools: list, instructions: str):
         self.cfg = cfg
+        self.tools = tools
         self.messages: list = [
-            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "system", "content": instructions},
             {"role": "user", "content": request},
         ]
 
     async def ask(self, client: httpx.AsyncClient, must_finish: bool) -> Turn:
         choice = {"type": "function", "function": {"name": "finish"}} if must_finish else "auto"
-        body = {"model": self.cfg.model, "messages": self.messages, "tools": TOOLS,
+        body = {"model": self.cfg.model, "messages": self.messages, "tools": self.tools,
                 "tool_choice": choice}
         if self.cfg.reasoning_effort:
             body["reasoning_effort"] = self.cfg.reasoning_effort
@@ -506,14 +567,14 @@ class _Responses:
     family) take tools only here.
     """
 
-    TOOLS = [{"type": "function", **tool["function"]} for tool in TOOLS]
-
-    def __init__(self, cfg: Config, request: str):
+    def __init__(self, cfg: Config, request: str, tools: list, instructions: str):
         self.cfg = cfg
         self.previous: str | None = None
         self.input: list = [{"role": "user", "content": request}]
-        self.tools = self.TOOLS + ([{"type": "web_search"}] if cfg.web_search else [])
-        self.instructions = SYSTEM_PROMPT + (WEB_SEARCH_PROMPT if cfg.web_search else "")
+        self.tools = [{"type": "function", **tool["function"]} for tool in tools]
+        if cfg.web_search:
+            self.tools.append({"type": "web_search"})
+        self.instructions = instructions
 
     async def ask(self, client: httpx.AsyncClient, must_finish: bool) -> Turn:
         choice = {"type": "function", "name": "finish"} if must_finish else "auto"
@@ -564,24 +625,71 @@ async def run(
     client: httpx.AsyncClient,
     search: Callable[[str], tuple[list[dict], bool]],
     progress: Callable[[str], Awaitable[None]] | None = None,
+    annas_search: Callable[[str], list[dict] | None] | None = None,
 ) -> Result:
     """
     Answer `request`. `search(query)` is the bot's blocking catalog search
     (it runs in a worker thread) returning (record dicts, truncated):
     truncated when the catalog holds more than it returned; `progress(text)`
-    reports each step. Raises LLMError when the endpoint fails.
+    reports each step. `annas_search(query)`, when given, is a blocking
+    search of the external archive (also in a worker thread) returning
+    record dicts, or None when it could not answer. Raises LLMError when
+    the endpoint fails.
     """
-    conversation = (_Responses if cfg.api == "responses" else _ChatCompletions)(cfg, request)
+    tools_defs = TOOLS + ([ARCHIVE_TOOL] if annas_search else [])
+    instructions = SYSTEM_PROMPT + (ARCHIVE_PROMPT if annas_search else "") \
+        + (WEB_SEARCH_PROMPT if cfg.web_search else "")
+    conversation = (_Responses if cfg.api == "responses" else _ChatCompletions)(
+        cfg, request, tools_defs, instructions
+    )
     usage = Usage()
     shown: dict[int, dict] = {}  # id -> record the model has seen
     # One id per book file, however many searches show it: otherwise the
     # same edition could be picked twice under two ids.
     id_of: dict[tuple, int] = {}
+    # The same for external-archive hits; ids continue after the catalog's,
+    # so no id ever names a record in both namespaces.
+    archive_shown: dict[int, dict] = {}
+    archive_id_of: dict[str, int] = {}
     fetched: set[str] = set()  # URLs the model opened or its web searches returned
 
     async def report(text: str) -> None:
         if progress:
             await progress(text)
+
+    async def search_archive(args: dict) -> str:
+        queries = args.get("queries") or []
+        if isinstance(queries, str):  # one query instead of a list: not its letters
+            queries = [queries]
+        if not isinstance(queries, list):
+            return "error: queries must be a list of strings"
+        queries = [q for q in queries if isinstance(q, str) and q.strip()]
+        dropped = len(queries) > MAX_QUERIES_PER_CALL
+        queries = queries[:MAX_QUERIES_PER_CALL]
+        if not queries:
+            return "error: give at least one query"
+        await report(t("llm_searching_annas", queries="; ".join(queries)))
+        out = []
+        for query in queries:
+            hits = await asyncio.to_thread(annas_search, query) or []
+            # The callable caps results at its own limit; a full page means
+            # the archive may hold more, and only the shown ones were ranked.
+            lines = [f'query "{query}": '
+                     + (f"over {len(hits)} found, only {len(hits)} shown: add words"
+                        if len(hits) >= RESULTS_PER_QUERY
+                        else f"{len(hits)} found")]
+            for hit in hits:
+                record_id = archive_id_of.setdefault(
+                    hit["md5"], len(id_of) + len(archive_id_of) + 1)
+                archive_shown[record_id] = hit
+                lines.append(describe_archive_record(record_id, hit))
+            out.append("\n".join(lines))
+        if dropped:
+            out.append(
+                f"note: only the first {MAX_QUERIES_PER_CALL} queries were run; "
+                "resend the rest in another call"
+            )
+        return "\n\n".join(out)
 
     async def search_catalog(args: dict) -> str:
         queries = args.get("queries") or []
@@ -641,6 +749,10 @@ async def run(
         ids = [i for i in args.get("record_ids") or []
                if isinstance(i, int) and not isinstance(i, bool) and i in shown]
         picked = [shown[i] for i in dict.fromkeys(ids)]
+        # Archive picks follow the same provenance rule, in their own
+        # namespace: a catalog id here picks nothing (and vice versa).
+        aa_ids = [i for i in args.get("archive_ids") or []
+                  if isinstance(i, int) and not isinstance(i, bool) and i in archive_shown]
         external = []
         for item in args.get("external") or []:
             if isinstance(item, dict) and isinstance(item.get("url"), str) and item["url"] in fetched:
@@ -648,9 +760,14 @@ async def run(
                 title = _verified_text(str(item.get("title") or ""), fetched).strip()
                 external.append((title or item["url"], item["url"]))
         return Result(_verified_text(answer, fetched).strip(), picked[:MAX_PICKS],
-                      external[:MAX_EXTERNAL], max(0, len(picked) - MAX_PICKS), usage)
+                      external[:MAX_EXTERNAL], max(0, len(picked) - MAX_PICKS),
+                      usage=usage,
+                      annas=[archive_shown[i] for i in
+                             dict.fromkeys(aa_ids)][:MAX_ARCHIVE_PICKS])
 
     tools = {"search_catalog": search_catalog, "fetch_page": open_page}
+    if annas_search:
+        tools["search_archive"] = search_archive
     for step in range(cfg.max_steps):
         # The last step must answer with what it has instead of searching on.
         turn = await conversation.ask(client, must_finish=step == cfg.max_steps - 1)

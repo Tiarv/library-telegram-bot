@@ -64,7 +64,8 @@ class FakeWorld:
         status, headers, body = self.pages[page_url]
         return httpx.Response(status, headers=headers, stream=_PageBody(body))
 
-    async def run(self, request="как Солярис", cfg=CFG, search=lambda q: ([SOLARIS], False), progress=None):
+    async def run(self, request="как Солярис", cfg=CFG, search=lambda q: ([SOLARIS], False),
+                  progress=None, annas=None):
         async def resolve(host):
             return ADDRESSES.get(host) or await real_resolve(host)
 
@@ -74,7 +75,8 @@ class FakeWorld:
         with mock.patch.object(llm_search, "_resolve", resolve), \
                 mock.patch.object(llm_search, "_new_page_client", page_client):
             async with httpx.AsyncClient(transport=httpx.MockTransport(self.handler)) as client:
-                return await llm_search.run(request, cfg, client, search, progress)
+                return await llm_search.run(request, cfg, client, search, progress,
+                                            annas_search=annas)
 
     def tool_outputs(self):
         return [m["content"] for m in self.llm_requests[-1]["messages"] if m["role"] == "tool"]
@@ -271,6 +273,73 @@ class Loop(unittest.IsolatedAsyncioTestCase):
     async def test_endpoint_error(self):
         with self.assertRaises(llm_search.LLMError):
             await FakeWorld([500]).run()
+
+
+class ArchiveSearch(unittest.IsolatedAsyncioTestCase):
+    """The external-archive tool: same provenance rules as the catalog, and
+    the model is never told what the archive is (the endpoint would learn
+    the user's choice of source from the system prompt)."""
+
+    ARCHIVE_HIT = {"md5": "0123456789abcdef0123456789abcdef", "source_id": "zlib:1",
+                   "title": "Solaris", "author": "Lem,Stanislaw", "year": "1961",
+                   "lang": "en", "ext": "epub"}
+
+    async def test_shown_archive_hits_can_be_picked_and_the_source_stays_hidden(self):
+        world = FakeWorld([
+            call("search_catalog", {"queries": ["солярис"]}),
+            call("search_archive", {"queries": ["lem solaris"]}),
+            call("finish", {"answer": "ok", "record_ids": [1],
+                            "archive_ids": [2, 99]}),
+        ])
+        result = await world.run(search=lambda q: ([SOLARIS], False),
+                                 annas=lambda q: [self.ARCHIVE_HIT])
+        self.assertEqual(result.records, [SOLARIS])
+        self.assertEqual(result.annas, [self.ARCHIVE_HIT])  # 99 was never shown
+        # the model saw the result line, tagged without naming the archive
+        # (the catalog search output comes first, the archive's second)
+        self.assertIn("2 | Lem,Stanislaw | Solaris | 1961 | en | epub | external archive",
+                      world.tool_outputs()[1])
+        # and nowhere in what the endpoint receives is the archive named
+        self.assertNotRegex(json.dumps(world.llm_requests[0], ensure_ascii=False),
+                            r"[Aa]nna")
+
+    async def test_without_the_tool_the_model_gets_no_archive_and_no_prompt(self):
+        world = FakeWorld([
+            call("search_catalog", {"queries": ["солярис"]}),
+            call("finish", {"answer": "ok", "record_ids": [1]}),
+        ])
+        await world.run()
+        payload = json.dumps(world.llm_requests[0], ensure_ascii=False)
+        self.assertNotIn("search_archive", payload)  # no tool without the archive
+        self.assertNotRegex(payload, r"[Aa]nna")     # and the source stays unnamed
+
+    async def test_namespaces_do_not_leak_into_each_other(self):
+        world = FakeWorld([
+            call("search_catalog", {"queries": ["солярис"]}),
+            call("search_archive", {"queries": ["lem"]}),
+            # id 1 is the catalog record, id 2 the archive hit: swapped ids
+            call("finish", {"answer": "ok", "record_ids": [2], "archive_ids": [1]}),
+        ])
+        result = await world.run(search=lambda q: ([SOLARIS], False),
+                                 annas=lambda q: [self.ARCHIVE_HIT])
+        self.assertEqual((result.records, result.annas), ([], []))
+
+    async def test_picks_are_capped_and_a_failed_search_is_survived(self):
+        hits = [dict(self.ARCHIVE_HIT, md5=f"{i:032x}", title=f"t{i}") for i in range(4)]
+        world = FakeWorld([
+            call("search_archive", {"queries": ["a", "b"]}),
+            call("finish", {"answer": "ok", "archive_ids": [1, 2, 3, 4]}),
+        ])
+        with mock.patch.object(llm_search, "MAX_ARCHIVE_PICKS", 2):
+            result = await world.run(search=lambda q: ([], False), annas=lambda q: hits)
+        self.assertEqual([h["title"] for h in result.annas], ["t0", "t1"])
+        # a search that could not answer reads as no hits, not as an error
+        world = FakeWorld([
+            call("search_archive", {"queries": ["x"]}),
+            call("finish", {"answer": "ok", "archive_ids": []}),
+        ])
+        result = await world.run(search=lambda q: ([], False), annas=lambda q: None)
+        self.assertIn("query \"x\": 0 found", world.tool_outputs()[0])
 
 
 class UsageAndResponsesApi(unittest.IsolatedAsyncioTestCase):
