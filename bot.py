@@ -106,7 +106,8 @@ ASK_STATUS_STEPS = 6
 # (chat_id, user_id) with an /ask running: one at a time per user.
 ASK_BUSY: set[tuple[int, int]] = set()
 # (chat_id, user_id) -> (token, query) of the last empty /find, for its
-# "ask the AI" button: callback_data is limited to 64 bytes.
+# "ask the AI" and "search Anna's Archive" buttons: callback_data is
+# limited to 64 bytes.
 PENDING_ASK: dict[tuple[int, int], tuple[str, str]] = {}
 # (chat_id, user_id) -> (token, query, show_all) of the last /find the index
 # could not answer, for its "search anyway" button.
@@ -114,6 +115,12 @@ PENDING_SCAN: dict[tuple[int, int], tuple[str, str, bool]] = {}
 
 # ebook-convert is CPU- and memory-hungry: never run two at once.
 CONVERT_LOCK = asyncio.Lock()
+
+# (chat_id, user_id) -> (token, hits) of the last /aa search, for its
+# numbered fetch buttons.
+AA_HITS: dict[tuple[int, int], tuple[str, list[dict]]] = {}
+# How many /aa hits are listed; each gets a button, one fetch per tap.
+AA_DISPLAY = 10
 
 # Retrievals, catalog exports and fallback scans can each occupy an update
 # worker for minutes. Keep most of the five update slots available, and do not
@@ -1295,12 +1302,17 @@ async def _search_and_reply(update: Update, message, pattern: str, show_all: boo
         markup = None
         if key is not None:
             MATCH_CACHE.pop(key, None)
-            if LLM_CONFIG is not None:
+            buttons = []
+            if LLM_CONFIG is not None or aa_fallback.SWARMHOLLER_DIR:
                 token = secrets.token_hex(4)
                 PENDING_ASK[key] = (token, pattern)
-                markup = InlineKeyboardMarkup(
-                    [[InlineKeyboardButton(t("ask_ai_button"), callback_data=f"ask_llm:{token}")]]
-                )
+                if LLM_CONFIG is not None:
+                    buttons.append(InlineKeyboardButton(
+                        t("ask_ai_button"), callback_data=f"ask_llm:{token}"))
+                if aa_fallback.SWARMHOLLER_DIR:
+                    buttons.append(InlineKeyboardButton(
+                        t("aa_search_button"), callback_data=f"aafind:{token}"))
+                markup = InlineKeyboardMarkup([buttons])
         await message.reply_text(t("not_found"), reply_markup=markup)
         return
 
@@ -1532,20 +1544,24 @@ async def ask_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 AA_WAKE: asyncio.Event | None = None
 
 
+def _aa_enqueue(key: tuple[int, int], hit: dict) -> str | None:
+    """Queue one archive hit for the background fetch; None, or why not."""
+    return aa_fallback.enqueue({
+        "md5": hit.get("md5") or "",
+        "source_id": hit.get("source_id") or "",
+        "title": hit.get("title") or hit.get("md5") or "",
+        "author": hit.get("author") or "",
+        "ext": (hit.get("ext") or "").lstrip(".").lower(),
+        "chat_id": key[0],
+        "user_id": key[1],
+    })
+
+
 async def _aa_queue_picked(message, key: tuple[int, int], records: list[dict]) -> None:
     """Queue the archive records the model picked; tell the user what to expect."""
     queued = full = 0
-    for rec in records:
-        refused = aa_fallback.enqueue({
-            "md5": rec.get("md5") or "",
-            "source_id": rec.get("source_id") or "",
-            "title": rec.get("title") or rec.get("md5") or "",
-            "author": rec.get("author") or "",
-            "ext": (rec.get("ext") or "").lstrip(".").lower(),
-            "chat_id": key[0],
-            "user_id": key[1],
-        })
-        if refused:
+    for hit in records:
+        if _aa_enqueue(key, hit):
             full += 1
         else:
             queued += 1
@@ -1638,6 +1654,92 @@ async def _aa_send_file(bot, chat_id: int, job: dict, path: str) -> None:
                                                   reason=t("send_failed")))
     finally:
         UPLOAD_MEMORY_BUDGET.release(charge)
+
+
+async def aa_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """
+    /aa <words> — search Anna's Archive without the AI. Same query rules as
+    /find (words AND-ed, -word NOT); the listed hits each get a button that
+    queues them for the background BitTorrent fetch.
+    """
+    message = update.effective_message
+    if message is None:
+        return
+    if not aa_fallback.SWARMHOLLER_DIR:
+        await message.reply_text(t("aa_not_configured"))
+        return
+    args = list(context.args) if context.args is not None else (message.text or "").split()
+    if not args:
+        await message.reply_text(t("aa_usage"))
+        return
+    pattern = " ".join(args)
+    positive, _ = inpx_common.tokenize_query(pattern)
+    if not positive:
+        await message.reply_text(t("find_need_positive"))
+        return
+    await _aa_search_and_reply(update, message, pattern)
+
+
+async def _aa_search_and_reply(update: Update, message, pattern: str) -> None:
+    """Run one archive search and list its hits with numbered fetch buttons."""
+    shown_q = pattern if len(pattern) <= 200 else pattern[:199] + "…"
+    await message.reply_text(t("aa_searching", query=shown_q))
+    hits = await asyncio.to_thread(aa_fallback.search, pattern) or []
+    if not hits:
+        await message.reply_text(t("not_found"))
+        return
+    shown = hits[:AA_DISPLAY]
+    lines = [t("aa_hits_header", total=len(hits))
+             + (t("aa_truncated", count=len(shown)) if len(hits) > len(shown) else "")]
+    for n, hit in enumerate(shown, 1):
+        author = (hit.get("author") or "").strip() or "<?>"
+        title = (hit.get("title") or "").strip() or "<?>"
+        ext = (hit.get("ext") or "").strip() or "?"
+        lines.append(f"{n}. {author[:80]} — {title[:120]} [{ext[:24]}]")
+    token = secrets.token_hex(4)
+    key = _cache_key_from_update(update)
+    if key is not None:
+        AA_HITS[key] = (token, shown)
+    buttons = [InlineKeyboardButton(str(n), callback_data=f"aa:{token}:{n}")
+               for n in range(1, len(shown) + 1)]
+    markup = InlineKeyboardMarkup(
+        [buttons[i:i + 5] for i in range(0, len(buttons), 5)])
+    await _send_with_one_retry(lambda: message.reply_text(
+        "\n".join(lines)[:TELEGRAM_MAX_MESSAGE_LEN], reply_markup=markup))
+
+
+async def aa_search_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """The "Anna's Archive" button under an empty /find: the same words."""
+    message = await _take_button(update)
+    if message is None:
+        return
+    key = _cache_key_from_update(update)
+    pending = PENDING_ASK.get(key) if key is not None else None
+    token = (update.callback_query.data or "").partition(":")[2]
+    if not pending or pending[0] != token:
+        await message.reply_text(t("ask_stale"))
+        return
+    await _aa_search_and_reply(update, message, pending[1])
+
+
+async def aa_pick_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """"aa:<token>:<n>": queue that hit of the last /aa search."""
+    message = await _take_button(update)
+    if message is None:
+        return
+    key = _cache_key_from_update(update)
+    pending = AA_HITS.get(key) if key is not None else None
+    _, token, n = ((update.callback_query.data or "") + "::").split(":")[:3]
+    if not pending or pending[0] != token or not n.isdigit() \
+            or not 1 <= int(n) <= len(pending[1]):
+        await message.reply_text(t("ask_stale"))
+        return
+    if _aa_enqueue(key, pending[1][int(n) - 1]):
+        await message.reply_text(t("aa_queue_full"))
+        return
+    if AA_WAKE is not None:
+        AA_WAKE.set()
+    await message.reply_text(t("aa_queued", count=1))
 
 
 async def ask_llm_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -2304,6 +2406,8 @@ async def post_init(application: Application) -> None:
     names = ["help", "find", "get", "info", "compare", "dump", "lang", "invite"]
     if LLM_CONFIG is not None:
         names.append("ask")
+    if aa_fallback.SWARMHOLLER_DIR:
+        names.append("aa")
     for lang in i18n.STRINGS:
         token = i18n.LANG.set(lang)
         try:
@@ -2372,6 +2476,14 @@ def add_handlers(application: Application) -> None:
     application.add_handler(
         CommandHandler("ask", ask_cmd, filters=allowed_users_filter)
     )
+    if aa_fallback.SWARMHOLLER_DIR:
+        application.add_handler(
+            CommandHandler(["aa", "annas"], aa_cmd, filters=allowed_users_filter)
+        )
+        application.add_handler(CallbackQueryHandler(aa_pick_callback, pattern="^aa:"))
+        application.add_handler(
+            CallbackQueryHandler(aa_search_callback, pattern="^aafind:")
+        )
     application.add_handler(CallbackQueryHandler(next_results_callback, pattern="^next:"))
     application.add_handler(CallbackQueryHandler(ask_llm_callback, pattern="^ask_llm:"))
     application.add_handler(CallbackQueryHandler(scan_callback, pattern="^scan:"))

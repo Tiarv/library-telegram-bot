@@ -27,6 +27,7 @@ Another telegram bot that provides interface to INPX-based libraries
 /compare a b       two books side by side
 /dump              the whole catalog as CSV parts
 /ask <request>     LLM search in your own words (if configured)
+/aa <words>        search Anna's Archive by keywords (if configured)
 /lang              choose the language (English or Russian)
 /invite            give another Telegram user access: pick a contact, or give an id or @username
 ```
@@ -121,13 +122,17 @@ The request, and the catalog records the model looks at, are sent to the endpoin
 
 With an `[annas]` section pointing at a local [swarmholler](https://github.com/emberian/swarmholler)
 checkout (run as an external tool; build its indexes per its GUIDE — `aria2`
-needed for transfers), `/ask`'s model gets a second, lower-priority search
-over Anna's Archive metadata. The model is never told what the source is:
-the endpoint only sees "an external archive". When the catalog clearly lacks
-a book, the model may pick archive results; each pick is queued (jobs survive
-restarts, capped per user) and fetched in the background over BitTorrent —
+needed for transfers), the archive is reachable two ways. `/aa <words>`
+searches it directly, with the same query rules as `/find` (words AND-ed,
+`-word` NOT); the listed hits each have a button that queues them for the
+background fetch. And an empty `/find` offers a "Anna's Archive" button next
+to "ask the AI" — also without the AI. `/ask`'s model additionally gets a
+second, lower-priority search over the same archive. The model is never told
+what the source is: the endpoint only sees "an external archive". Picked or
+button-queued books go into one queue (jobs survive restarts, capped per
+user) and are fetched in the background over BitTorrent —
 aria2 downloads only that file's pieces from the containing torrent and the
-result is checked against the catalog MD5. The bot sends the book whenever
+result is checked against the catalog MD5. The bot sends each book whenever
 it arrives, or reports why it could not be fetched. This is slow (minutes to
 the transfer timeout) and best-effort: a catalog hit can outlive every seed.
 Transfers expose the server's IP to the torrent's swarm. The archive's

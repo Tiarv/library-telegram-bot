@@ -1748,6 +1748,14 @@ class AnnasArchive(unittest.IsolatedAsyncioTestCase):
         ):
             patcher.start()
             self.addCleanup(patcher.stop)
+        # The queue file is isolated for the whole class: every test that
+        # enqueues or peeks must stay inside it.
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        patcher = mock.patch.object(bot.aa_fallback, "JOBS_PATH",
+                                    os.path.join(tmp.name, "jobs.json"))
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def test_config_section(self):
         import configparser
@@ -1776,10 +1784,7 @@ class AnnasArchive(unittest.IsolatedAsyncioTestCase):
             edit_text=mock.AsyncMock(), delete=mock.AsyncMock())
         result = bot.llm_search.Result("ok", annas=[self.HIT])
         wake = asyncio.Event()
-        with tempfile.TemporaryDirectory() as tmp, \
-                mock.patch.object(bot.aa_fallback, "JOBS_PATH",
-                                  os.path.join(tmp, "jobs.json")), \
-                mock.patch.object(bot.aa_fallback, "SWARMHOLLER_DIR", "/sw"), \
+        with mock.patch.object(bot.aa_fallback, "SWARMHOLLER_DIR", "/sw"), \
                 mock.patch.object(bot, "AA_WAKE", wake), \
                 mock.patch.object(bot.llm_search, "run", return_value=result) as run, \
                 mock.patch.object(bot, "send_long_text"), \
@@ -1812,17 +1817,15 @@ class AnnasArchive(unittest.IsolatedAsyncioTestCase):
                 f.write(b"book")
             fake_bot = SimpleNamespace(send_message=mock.AsyncMock(),
                                        send_document=mock.AsyncMock())
-            with mock.patch.object(bot.aa_fallback, "JOBS_PATH",
-                                   os.path.join(tmp, "jobs.json")), \
-                    mock.patch.object(bot.aa_fallback, "DOWNLOADS", tmp), \
+            with mock.patch.object(bot.aa_fallback, "DOWNLOADS", tmp), \
                     mock.patch.object(bot.aa_fallback, "fetch", return_value=book), \
                     mock.patch.object(bot, "AA_WAKE", None):
                 bot.aa_fallback.enqueue({**self.HIT, "title": "Solaris",
                                          "author": "Lem", "chat_id": 1, "user_id": 1})
                 worker = asyncio.create_task(
                     bot.aa_worker(SimpleNamespace(bot=fake_bot)))
-                for _ in range(100):  # until the worker delivers
-                    if fake_bot.send_document.await_count:
+                for _ in range(200):  # until the worker finishes the job
+                    if bot.aa_fallback.take() is None:
                         break
                     await asyncio.sleep(0.01)
                 worker.cancel()
@@ -1840,16 +1843,14 @@ class AnnasArchive(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as tmp:
             fake_bot = SimpleNamespace(send_message=mock.AsyncMock(),
                                        send_document=mock.AsyncMock())
-            with mock.patch.object(bot.aa_fallback, "JOBS_PATH",
-                                   os.path.join(tmp, "jobs.json")), \
-                    mock.patch.object(bot.aa_fallback, "fetch",
-                                      side_effect=RuntimeError("Transfer timed out.")), \
+            with mock.patch.object(bot.aa_fallback, "fetch",
+                                   side_effect=RuntimeError("Transfer timed out.")), \
                     mock.patch.object(bot, "AA_WAKE", None):
                 bot.aa_fallback.enqueue({**self.HIT, "chat_id": 1, "user_id": 1})
                 worker = asyncio.create_task(
                     bot.aa_worker(SimpleNamespace(bot=fake_bot)))
-                for _ in range(100):
-                    if fake_bot.send_message.await_count >= 2:
+                for _ in range(200):  # until the worker finishes the job
+                    if bot.aa_fallback.take() is None:
                         break
                     await asyncio.sleep(0.01)
                 worker.cancel()
@@ -1858,6 +1859,68 @@ class AnnasArchive(unittest.IsolatedAsyncioTestCase):
             self.assertIn("Could not fetch",
                           fake_bot.send_message.await_args_list[-1][0][1])
             fake_bot.send_document.assert_not_awaited()
+
+    async def test_aa_command_searches_without_the_ai(self):
+        update = fake_update("/aa lem solaris")
+        with mock.patch.object(bot.aa_fallback, "SWARMHOLLER_DIR", "/sw"), \
+                mock.patch.object(bot.aa_fallback, "search",
+                                  return_value=[self.HIT] * 3) as search:
+            await bot.aa_cmd(update, SimpleNamespace(args=["lem", "solaris"]))
+        search.assert_called_once_with("lem solaris")
+        self.addCleanup(bot.AA_HITS.clear)
+        token, hits = bot.AA_HITS[(1, 1)]
+        self.assertEqual(len(hits), 3)
+        listed = update.effective_message.reply_text.await_args_list[-1]
+        self.assertIn("Anna's Archive: 3 found", listed[0][0])
+        self.assertIn("1. Lem,Stanislaw — Solaris [epub]", listed[0][0])
+        buttons = listed[1]["reply_markup"].inline_keyboard
+        self.assertEqual(buttons[0][0].callback_data, f"aa:{token}:1")
+
+        # tapping a number queues exactly that hit and wakes the worker
+        wake = asyncio.Event()
+        with mock.patch.object(bot, "AA_WAKE", wake):
+            pick = fake_callback(f"aa:{token}:2")
+            await bot.aa_pick_callback(pick, None)
+        self.assertTrue(wake.is_set())
+        job = bot.aa_fallback.take()
+        self.assertEqual((job["md5"], job["chat_id"], job["user_id"]),
+                         (self.HIT["md5"], 1, 1))
+        self.assertIn("Queued 1 book", pick.effective_message.reply_text.await_args[0][0])
+
+    async def test_aa_command_without_the_feature_or_words(self):
+        update = fake_update("/aa x")
+        with mock.patch.object(bot.aa_fallback, "SWARMHOLLER_DIR", None):
+            await bot.aa_cmd(update, SimpleNamespace(args=["x"]))
+        self.assertIn("not set up", update.effective_message.reply_text.await_args[0][0])
+        update = fake_update("/aa -only")
+        with mock.patch.object(bot.aa_fallback, "SWARMHOLLER_DIR", "/sw"), \
+                mock.patch.object(bot.aa_fallback, "search",
+                                  return_value=None) as search:
+            await bot.aa_cmd(update, SimpleNamespace(args=["-only"]))
+        search.assert_not_called()  # a negative-only query is refused first
+        self.assertIn("at least one word without",
+                      update.effective_message.reply_text.await_args[0][0])
+
+    async def test_empty_find_offers_the_archive_button_beside_the_ai(self):
+        update = fake_update("солярис")
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(bot, "INPX_FILES",
+                                  [_tiny_inpx(os.path.join(tmp, "lib.inpx"))]), \
+                mock.patch.object(bot, "search_in_inpx_records",
+                                  return_value=([], False, [])), \
+                mock.patch.object(bot.aa_fallback, "SWARMHOLLER_DIR", "/sw"):
+            await bot.check_inpx(update, SimpleNamespace(args=None))
+        buttons = update.effective_message.reply_text.await_args[1][
+            "reply_markup"].inline_keyboard[0]
+        datas = [b.callback_data for b in buttons]
+        self.assertTrue(any(d.startswith("ask_llm:") for d in datas))
+        self.assertTrue(any(d.startswith("aafind:") for d in datas))
+        # and the button runs the same words against the archive
+        token = next(d.partition(":")[2] for d in datas if d.startswith("aafind:"))
+        with mock.patch.object(bot.aa_fallback, "search",
+                               return_value=[self.HIT]) as search:
+            await bot.aa_search_callback(fake_callback(f"aafind:{token}"), None)
+        search.assert_called_once_with("солярис")
 
 
 class Languages(unittest.IsolatedAsyncioTestCase):
