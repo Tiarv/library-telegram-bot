@@ -1,4 +1,5 @@
 """Run with: python3 -m unittest"""
+import io
 import json
 import os
 import subprocess
@@ -17,11 +18,23 @@ def completed(stdout="", stderr="", returncode=0):
 MD5 = "0123456789abcdef0123456789abcdef"
 
 
+def isolated_health(case, path="/nope/aa_swarm_health.json"):
+    """Keep the seeder cache away from the developer's real one (and the
+    network): point HEALTH_PATH somewhere empty and reset the memo."""
+    for patcher in (
+        mock.patch.object(aa_fallback, "HEALTH_PATH", path),
+        mock.patch.object(aa_fallback, "_HEALTH", None),
+    ):
+        patcher.start()
+        case.addCleanup(patcher.stop)
+
+
 class Search(unittest.TestCase):
     def setUp(self):
         patcher = mock.patch.object(aa_fallback, "SWARMHOLLER_DIR", "/sw")
         patcher.start()
         self.addCleanup(patcher.stop)
+        isolated_health(self)
 
     def test_off_or_failing_tool_answers_none(self):
         with mock.patch.object(aa_fallback, "SWARMHOLLER_DIR", None):
@@ -79,10 +92,30 @@ class Search(unittest.TestCase):
             hits = aa_fallback.search("solaris -russian")
         self.assertEqual([h["md5"] for h in hits], [MD5])
 
+    def test_hits_carry_the_torrent_and_its_live_seeders(self):
+        rows = [
+            {"md5": MD5, "source_id": "zlib:1", "title": "Solaris",
+             "author": "Lem", "btih": "AB12"},
+            {"md5": "e" * 32, "source_id": "zlib:2", "title": "Other",
+             "author": "X", "btih": "ZZ99"},
+        ]
+        with mock.patch.object(aa_fallback, "_run_swarmholler",
+                               return_value=completed(stdout=json.dumps(rows))), \
+                mock.patch.object(aa_fallback, "_HEALTH", {"ab12": 3}):
+            hits = aa_fallback.search("solaris")
+        self.assertEqual(hits[0]["btih"], "AB12")
+        self.assertEqual(hits[0]["seeds"], 3)
+        self.assertNotIn("seeds", hits[1])  # unknown torrent: no guess
+
 
 class Fetch(unittest.TestCase):
     def setUp(self):
         patcher = mock.patch.object(aa_fallback, "SWARMHOLLER_DIR", "/sw")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        isolated_health(self)
+        # fetch() may refresh a stale cache; not in tests.
+        patcher = mock.patch.object(aa_fallback, "_refresh_if_stale")
         patcher.start()
         self.addCleanup(patcher.stop)
         self.job = {"md5": MD5, "source_id": "zlib:1"}
@@ -123,6 +156,69 @@ class Fetch(unittest.TestCase):
                     mock.patch.object(aa_fallback, "_run_swarmholler", return_value=completed(
                         stderr=f"RuntimeError: Already exists: {book}", returncode=1)):
                 self.assertEqual(aa_fallback.fetch(self.job), book)
+
+    def test_a_dead_swarm_fails_fast_without_a_transfer(self):
+        self.job["btih"] = "DEADBEEF"
+        with mock.patch.object(aa_fallback, "_HEALTH", {"deadbeef": 0}), \
+                mock.patch.object(aa_fallback, "_run_swarmholler") as run:
+            with self.assertRaisesRegex(RuntimeError, "no seeders"):
+                aa_fallback.fetch(self.job)
+        run.assert_not_called()
+
+    def test_a_live_or_unknown_swarm_still_transfers(self):
+        self.job["btih"] = "DEADBEEF"
+        for health in ({"deadbeef": 2}, {}):  # alive; scrape lacks it
+            with tempfile.TemporaryDirectory() as tmp:
+                book = os.path.join(tmp, f"{MD5}.epub")
+                open(book, "w").close()
+                with mock.patch.object(aa_fallback, "_HEALTH", health), \
+                        mock.patch.object(aa_fallback, "DOWNLOADS", tmp), \
+                        mock.patch.object(aa_fallback, "_run_swarmholler",
+                                          return_value=completed(stdout=f"Verified {book}\n")):
+                    self.assertEqual(aa_fallback.fetch(self.job), book)
+
+
+class Health(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = os.path.join(self.tmp.name, "health.json")
+        isolated_health(self, self.path)
+
+    def test_the_cache_file_answers_seed_counts(self):
+        with open(self.path, "w") as f:
+            json.dump({"AB12": 3}, f)
+        self.assertEqual(aa_fallback.seeders("ab12"), 3)
+        self.assertEqual(aa_fallback.seeders("AB12"), 3)
+        self.assertIsNone(aa_fallback.seeders("zz"))
+
+    def test_refresh_writes_the_compact_cache(self):
+        payload = io.BytesIO(json.dumps({"rows": [
+            {"btih": "AB12", "live_seeders": 3},
+            {"btih": "CD34"},
+        ]}).encode())
+        with mock.patch("urllib.request.urlopen") as up:
+            up.return_value.__enter__.return_value = payload
+            aa_fallback.refresh_health()
+        with open(self.path) as f:
+            self.assertEqual(json.load(f), {"ab12": 3, "cd34": 0})
+        self.assertEqual(aa_fallback.seeders("AB12"), 3)
+
+    def test_a_failed_refresh_keeps_the_old_cache(self):
+        with open(self.path, "w") as f:
+            json.dump({"ab12": 3}, f)
+        with mock.patch("urllib.request.urlopen", side_effect=OSError("down")):
+            aa_fallback.refresh_health()  # must not raise
+        self.assertEqual(aa_fallback.seeders("ab12"), 3)
+
+    def test_only_a_stale_cache_is_refreshed(self):
+        with mock.patch.object(aa_fallback, "refresh_health") as refresh:
+            aa_fallback._refresh_if_stale()  # no cache file at all yet
+            refresh.assert_called_once()
+        open(self.path, "w").close()  # fresh mtime
+        with mock.patch.object(aa_fallback, "refresh_health") as refresh:
+            aa_fallback._refresh_if_stale()
+            refresh.assert_not_called()
 
 
 class Queue(unittest.TestCase):

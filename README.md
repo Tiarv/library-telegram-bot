@@ -135,7 +135,12 @@ aria2 downloads only that file's pieces from the containing torrent and the
 result is checked against the catalog MD5. The bot sends each book whenever
 it arrives, or reports why it could not be fetched. This is slow (minutes to
 the transfer timeout) and best-effort: a catalog hit can outlive every seed.
-Transfers expose the server's IP to the torrent's swarm. The archive's
+Live seeder counts come from [ATor](https://project-elyx.github.io/ATor/)'s
+public-domain tracker scrape (cached in the state directory, refreshed every
+few hours): a hit whose torrent has no seeders is marked with ☠ in `/aa`
+listings, shown to the AI model as "no seeds", and fails at once instead of
+burning the transfer timeout. Transfers expose the server's IP to the
+torrent's swarm. The archive's
 coverage ends with its pinned snapshots (Z-Library through August 2023 for
 the default indexes); there is nothing to refresh on a schedule.
 

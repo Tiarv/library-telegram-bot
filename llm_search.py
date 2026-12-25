@@ -117,8 +117,10 @@ or edition the catalog clearly lacks. A file found in the archive is \
 fetched in the background after your answer — slowly, and only if a peer \
 still shares it — so say that in the answer, and put the ids of the \
 archive results you recommend (their lines end with "external archive") \
-into finish.archive_ids, never into record_ids. Each pick starts a \
-separate slow transfer: recommend only what the user actually asked for.\
+into finish.archive_ids, never into record_ids. A result shown as "no \
+seeds" is close to unfetchable — recommend seeded results first. Each \
+pick starts a separate slow transfer: recommend only what the user \
+actually asked for.\
 """
 
 TOOLS = [
@@ -477,6 +479,9 @@ def describe_archive_record(record_id: int, hit: dict) -> str:
     archive (see ARCHIVE_PROMPT)."""
     columns = [hit.get("author", ""), hit.get("title", ""),
                hit.get("year", ""), hit.get("lang", ""), hit.get("ext", "")]
+    seeds = hit.get("seeds")
+    if seeds is not None:
+        columns.append("no seeds" if seeds == 0 else f"{seeds} seeds")
     return (f"{record_id} | " + " | ".join(c[:120] for c in columns)
             + " | external archive")
 

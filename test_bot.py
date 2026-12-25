@@ -1756,6 +1756,10 @@ class AnnasArchive(unittest.IsolatedAsyncioTestCase):
                                     os.path.join(tmp.name, "jobs.json"))
         patcher.start()
         self.addCleanup(patcher.stop)
+        # aa_worker seeds the seeder cache at startup; never from tests.
+        patcher = mock.patch.object(bot.aa_fallback, "refresh_health")
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def test_config_section(self):
         import configparser
@@ -1886,6 +1890,19 @@ class AnnasArchive(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((job["md5"], job["chat_id"], job["user_id"]),
                          (self.HIT["md5"], 1, 1))
         self.assertIn("Queued 1 book", pick.effective_message.reply_text.await_args[0][0])
+
+    async def test_aa_lists_mark_hits_whose_swarm_is_dead(self):
+        update = fake_update("/aa solaris")
+        dead = dict(self.HIT, md5="f" * 32, seeds=0)
+        with mock.patch.object(bot.aa_fallback, "SWARMHOLLER_DIR", "/sw"), \
+                mock.patch.object(bot.aa_fallback, "search",
+                                  return_value=[dead, self.HIT]):
+            await bot.aa_cmd(update, SimpleNamespace(args=["solaris"]))
+        self.addCleanup(bot.AA_HITS.clear)
+        listed = update.effective_message.reply_text.await_args_list[-1]
+        lines = listed[0][0].splitlines()
+        self.assertIn("1. Lem,Stanislaw — Solaris [epub] ☠", lines)
+        self.assertIn("2. Lem,Stanislaw — Solaris [epub]", lines)
 
     async def test_twentyfive_hits_fit_one_message_with_their_buttons(self):
         hits = [dict(self.HIT, md5=f"{i:032x}", title="T" * 200, author="A" * 200)

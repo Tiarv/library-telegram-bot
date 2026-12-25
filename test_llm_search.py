@@ -303,6 +303,18 @@ class ArchiveSearch(unittest.IsolatedAsyncioTestCase):
         self.assertNotRegex(json.dumps(world.llm_requests[0], ensure_ascii=False),
                             r"[Aa]nna")
 
+    def test_hits_show_their_live_seed_count(self):
+        line = llm_search.describe_archive_record(
+            7, dict(self.ARCHIVE_HIT, seeds=12))
+        self.assertIn("| 12 seeds | external archive", line)
+        dead = llm_search.describe_archive_record(
+            8, dict(self.ARCHIVE_HIT, seeds=0))
+        self.assertIn("| no seeds | external archive", dead)
+        # no data → no guess, and still no archive name
+        self.assertTrue(
+            llm_search.describe_archive_record(9, self.ARCHIVE_HIT)
+            .endswith("| epub | external archive"))
+
     async def test_without_the_tool_the_model_gets_no_archive_and_no_prompt(self):
         world = FakeWorld([
             call("search_catalog", {"queries": ["солярис"]}),

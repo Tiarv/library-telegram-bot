@@ -1549,6 +1549,7 @@ def _aa_enqueue(key: tuple[int, int], hit: dict) -> str | None:
     return aa_fallback.enqueue({
         "md5": hit.get("md5") or "",
         "source_id": hit.get("source_id") or "",
+        "btih": hit.get("btih") or "",
         "title": hit.get("title") or hit.get("md5") or "",
         "author": hit.get("author") or "",
         "ext": (hit.get("ext") or "").lstrip(".").lower(),
@@ -1577,6 +1578,9 @@ async def aa_worker(application: Application) -> None:
     """Fetch queued Anna's Archive books one at a time, forever."""
     global AA_WAKE
     AA_WAKE = asyncio.Event()
+    # Fill the seeder-count cache once before the first job; fetch()
+    # refreshes it again whenever it goes stale.
+    await asyncio.to_thread(aa_fallback.refresh_health)
     while True:
         job = aa_fallback.take()
         if job is None:
@@ -1701,7 +1705,9 @@ async def _aa_search_and_reply(update: Update, message, pattern: str) -> None:
         ext = (hit.get("ext") or "").strip() or "?"
         author = author[:per_line // 3]
         title = title[:max(20, per_line - len(author) - len(ext) - 8)]
-        lines.append(f"{n}. {author} — {title} [{ext[:12]}]")
+        # ☠: the live scrape shows no seeders for that hit's torrent.
+        lines.append(f"{n}. {author} — {title} [{ext[:12]}]"
+                     + (" ☠" if hit.get("seeds") == 0 else ""))
     token = secrets.token_hex(4)
     key = _cache_key_from_update(update)
     if key is not None:

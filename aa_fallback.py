@@ -15,6 +15,11 @@ user_lang.json; bot.py's worker delivers each book when it arrives.
 The queue file is only ever read and written from the application's
 event loop (run_ask enqueues, the worker takes and finishes jobs), so it
 needs no locking.
+
+ATor's public-domain tracker scrape (github.com/Project-ELYX/ATor) adds
+live seeder counts per torrent: the archive's own seeder servers went
+dark in Dec 2026, so a hit can outlive every seed of its torrent, and a
+dead swarm now fails at once instead of burning the transfer timeout.
 """
 from __future__ import annotations
 
@@ -25,6 +30,8 @@ import os
 import re
 import subprocess
 import sys
+import time
+import urllib.request
 
 import inpx_common
 
@@ -45,6 +52,14 @@ MAX_JOBS_PER_USER = 3
 JOBS_PATH = os.path.join(os.path.dirname(i18n.USER_LANG_PATH), "aa_jobs.json")
 DOWNLOADS = os.path.join(os.path.dirname(i18n.USER_LANG_PATH), "aa-downloads")
 
+# Where the seeder scrape lives (refreshed by its authors every 2h) and
+# where its compacted btih → seeders form is cached locally.
+HEALTH_URL = ("https://raw.githubusercontent.com/Project-ELYX/ATor/"
+              "data/swarm_triage.json")
+HEALTH_PATH = os.path.join(os.path.dirname(JOBS_PATH), "aa_swarm_health.json")
+HEALTH_MAX_AGE = 6 * 3600  # seconds; the scrape updates every 2h
+_HEALTH: dict[str, int] | None = None
+
 _MD5_RE = re.compile(r"[0-9a-f]{32}")
 
 
@@ -63,6 +78,49 @@ def _run_swarmholler(args: list[str], timeout: int) -> subprocess.CompletedProce
         text=True,
         timeout=timeout,
     )
+
+
+def _health() -> dict[str, int]:
+    """btih → live seeders from the local cache; this never downloads
+    (only refresh_health(), called from the worker thread, fills it)."""
+    global _HEALTH
+    if _HEALTH is None:
+        try:
+            with open(HEALTH_PATH, encoding="utf-8") as f:
+                loaded = json.load(f)
+            _HEALTH = {str(k).lower(): v for k, v in loaded.items()
+                       if isinstance(v, int)}
+        except (OSError, ValueError, AttributeError):
+            _HEALTH = {}
+    return _HEALTH
+
+
+def seeders(btih: str) -> int | None:
+    """Live seeders of a torrent, or None when the scrape lacks it."""
+    return _health().get((btih or "").lower())
+
+
+def refresh_health() -> None:
+    """Best-effort update of the seeder cache; failures keep the old one."""
+    global _HEALTH
+    try:
+        with urllib.request.urlopen(HEALTH_URL, timeout=120) as r:
+            rows = json.load(r)["rows"]
+        health = {str(row["btih"]).lower(): int(row.get("live_seeders") or 0)
+                  for row in rows if row.get("btih")}
+        inpx_common.write_json_atomic(HEALTH_PATH, health)
+        _HEALTH = health
+    except Exception as e:  # a dead overlay must never break a fetch
+        logger.warning("Swarm health refresh failed: %s", e)
+
+
+def _refresh_if_stale() -> None:
+    try:
+        age = time.time() - os.path.getmtime(HEALTH_PATH)
+    except OSError:
+        age = HEALTH_MAX_AGE + 1
+    if age > HEALTH_MAX_AGE:
+        refresh_health()
 
 
 def search(query: str) -> list[dict] | None:
@@ -108,7 +166,8 @@ def search(query: str) -> list[dict] | None:
         if any(n in text for n in negative):
             continue
         seen.add(md5)
-        hits.append({
+        btih = str(row["btih"])[:40]
+        hit = {
             "md5": md5,
             # A mapped result carries a download_id that --get wants instead.
             "source_id": str(row.get("download_id") or row.get("source_id") or ""),
@@ -117,7 +176,12 @@ def search(query: str) -> list[dict] | None:
             "year": str(row.get("year") or ""),
             "lang": str(row.get("lang") or ""),
             "ext": str(row.get("format") or ""),
-        })
+            "btih": btih,
+        }
+        seeds = seeders(btih)
+        if seeds is not None:
+            hit["seeds"] = seeds
+        hits.append(hit)
     return hits
 
 
@@ -128,6 +192,11 @@ def fetch(job: dict) -> str:
     MD5, or raises RuntimeError with a reason the user can read.
     """
     os.makedirs(DOWNLOADS, exist_ok=True)
+    _refresh_if_stale()
+    if seeders(job.get("btih") or "") == 0:
+        # The scrape shows nobody seeding this torrent; a transfer would
+        # only burn its whole timeout.
+        raise RuntimeError("the torrent has no seeders left")
     try:
         proc = _run_swarmholler(
             ["--get", job["md5"], "--source-id", job["source_id"],
