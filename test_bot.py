@@ -1887,6 +1887,23 @@ class AnnasArchive(unittest.IsolatedAsyncioTestCase):
                          (self.HIT["md5"], 1, 1))
         self.assertIn("Queued 1 book", pick.effective_message.reply_text.await_args[0][0])
 
+    async def test_twentyfive_hits_fit_one_message_with_their_buttons(self):
+        hits = [dict(self.HIT, md5=f"{i:032x}", title="T" * 200, author="A" * 200)
+                for i in range(bot.AA_DISPLAY)]
+        update = fake_update("/aa x")
+        with mock.patch.object(bot.aa_fallback, "SWARMHOLLER_DIR", "/sw"), \
+                mock.patch.object(bot.aa_fallback, "search", return_value=hits):
+            await bot.aa_cmd(update, SimpleNamespace(args=["x"]))
+        listed = update.effective_message.reply_text.await_args_list[-1]
+        text = listed[0][0]
+        buttons = [b for row in listed[1]["reply_markup"].inline_keyboard
+                   for b in row]
+        self.assertEqual(len(buttons), bot.AA_DISPLAY)
+        self.assertLessEqual(len(text), bot.TELEGRAM_MAX_MESSAGE_LEN)
+        # no button may point at a line the message limit cut off
+        self.assertIn(f"{bot.AA_DISPLAY}. ", text)
+        self.assertTrue(text.rstrip().endswith("]"))
+
     async def test_aa_command_without_the_feature_or_words(self):
         update = fake_update("/aa x")
         with mock.patch.object(bot.aa_fallback, "SWARMHOLLER_DIR", None):

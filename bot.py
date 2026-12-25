@@ -120,7 +120,7 @@ CONVERT_LOCK = asyncio.Lock()
 # numbered fetch buttons.
 AA_HITS: dict[tuple[int, int], tuple[str, list[dict]]] = {}
 # How many /aa hits are listed; each gets a button, one fetch per tap.
-AA_DISPLAY = 10
+AA_DISPLAY = 25
 
 # Retrievals, catalog exports and fallback scans can each occupy an update
 # worker for minutes. Keep most of the five update slots available, and do not
@@ -1691,11 +1691,17 @@ async def _aa_search_and_reply(update: Update, message, pattern: str) -> None:
     shown = hits[:AA_DISPLAY]
     lines = [t("aa_hits_header", total=len(hits))
              + (t("aa_truncated", count=len(shown)) if len(hits) > len(shown) else "")]
+    # One message holds the whole list and its buttons: every line gets a
+    # share of the message budget, so no button can point at a line the
+    # limit cut off.
+    per_line = max(80, (TELEGRAM_MAX_MESSAGE_LEN - 200) // len(shown))
     for n, hit in enumerate(shown, 1):
         author = (hit.get("author") or "").strip() or "<?>"
         title = (hit.get("title") or "").strip() or "<?>"
         ext = (hit.get("ext") or "").strip() or "?"
-        lines.append(f"{n}. {author[:80]} — {title[:120]} [{ext[:24]}]")
+        author = author[:per_line // 3]
+        title = title[:max(20, per_line - len(author) - len(ext) - 8)]
+        lines.append(f"{n}. {author} — {title} [{ext[:12]}]")
     token = secrets.token_hex(4)
     key = _cache_key_from_update(update)
     if key is not None:
