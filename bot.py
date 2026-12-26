@@ -1684,7 +1684,8 @@ async def aa_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not aa_fallback.SWARMHOLLER_DIR:
         await message.reply_text(t("aa_not_configured"))
         return
-    args = list(context.args) if context.args is not None else (message.text or "").split()
+    # CommandHandler always supplies args (an empty list at worst).
+    args = list(context.args or [])
     if not args:
         await message.reply_text(t("aa_usage"))
         return
