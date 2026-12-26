@@ -30,7 +30,7 @@ import sys
 import zipfile
 from collections import Counter
 
-from inpx_common import BOOK_EXTS, LooseContainer, resolves_inside
+from inpx_common import BOOK_EXTS, EXT_TAG_RE, LooseContainer, resolves_inside
 
 SEP = "\x04"
 LANG = "en"
@@ -41,7 +41,6 @@ GENRE = "unknown"
 SIDECAR_EXTS = {"jpg", "jpeg", "gif", "png", "css", "opf", "ncx", "nfo"}
 
 DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
-GUESS_EXT_RE = re.compile(r"\((%s)\)$" % "|".join(BOOK_EXTS), re.IGNORECASE)
 BRACKET_RE = re.compile(r"\[([^\[\]]*)\]")
 
 # The record layout, declared to the bot by the structure.info written
@@ -195,7 +194,7 @@ def describe(path: str, rel: str,
         # instead (unrar's listing), falling back to this stand-in.
         return f"{rel}/{best}", os.path.getsize(path), _ext(best).lower()
     if not ext:
-        m = GUESS_EXT_RE.search(base)
+        m = EXT_TAG_RE.search(base)
         if not m:
             raise Skip("no extension")
         return rel, os.path.getsize(path), m.group(1).lower()

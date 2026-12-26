@@ -51,7 +51,7 @@ BOOK_EXTS = ("epub", "pdf", "mobi", "azw", "azw3", "lit", "html", "htm",
 # repeats that tag. The tag, not the record, decides whether such a file
 # is a book: a record must not claim an arbitrary extension-less file
 # (id_rsa, .env) of a mixed-use directory as one.
-_EXT_TAG_RE = re.compile(r"\((%s)\)$" % "|".join(BOOK_EXTS), re.IGNORECASE)
+EXT_TAG_RE = re.compile(r"\((%s)\)$" % "|".join(BOOK_EXTS), re.IGNORECASE)
 
 # Inner files that are INPX archive metadata, never book records.
 INPX_METADATA_BASENAMES = {"structure.info", "collection.info", "version.info"}
@@ -951,7 +951,7 @@ class LooseContainer:
         if wrap:
             return "wrap", wrap
         if ext:
-            m = _EXT_TAG_RE.search(stem)
+            m = EXT_TAG_RE.search(stem)
             if m and m.group(1).lower() == ext:
                 direct = self._direct(stem)
                 if direct:
@@ -1023,7 +1023,7 @@ class LooseContainer:
                     if ext in BOOK_EXTS:
                         names.append(rel)
                     elif not ext and not fn.startswith("."):
-                        m = _EXT_TAG_RE.search(stem)
+                        m = EXT_TAG_RE.search(stem)
                         if m:
                             names.append(f"{rel}.{m.group(1).lower()}")
             self._names = names
