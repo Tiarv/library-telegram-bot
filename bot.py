@@ -1747,8 +1747,10 @@ async def aa_pick_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     key = _cache_key_from_update(update)
     pending = AA_HITS.get(key) if key is not None else None
     _, token, n = ((update.callback_query.data or "") + "::").split(":")[:3]
-    if not pending or pending[0] != token or not n.isdigit() \
+    if not pending or pending[0] != token or not (n.isascii() and n.isdigit()) \
             or not 1 <= int(n) <= len(pending[1]):
+        # isascii too: "①".isdigit() is True but int("①") raises, and a
+        # forged callback must get this reply, not an error handler.
         await message.reply_text(t("ask_stale"))
         return
     if _aa_enqueue(key, pending[1][int(n) - 1]):

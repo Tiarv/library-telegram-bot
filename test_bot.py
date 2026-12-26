@@ -1938,6 +1938,21 @@ class AnnasArchive(unittest.IsolatedAsyncioTestCase):
         self.assertIn("1. Lem,Stanislaw — Solaris [epub] ☠", lines)
         self.assertIn("2. Lem,Stanislaw — Solaris [epub]", lines)
 
+    async def test_a_forged_pick_number_is_refused(self):
+        update = fake_update("/aa solaris")
+        with mock.patch.object(bot.aa_fallback, "SWARMHOLLER_DIR", "/sw"), \
+                mock.patch.object(bot.aa_fallback, "search",
+                                  return_value=[self.HIT]):
+            await bot.aa_cmd(update, SimpleNamespace(args=["solaris"]))
+        self.addCleanup(bot.AA_HITS.clear)
+        token = bot.AA_HITS[(1, 1)][0]
+        # "①".isdigit() is True while int("①") raises ValueError
+        pick = fake_callback(f"aa:{token}:①")
+        await bot.aa_pick_callback(pick, None)
+        self.assertIn("out of date",
+                      pick.effective_message.reply_text.await_args[0][0])
+        self.assertIsNone(bot.aa_fallback.take())  # nothing was queued
+
     async def test_twentyfive_hits_fit_one_message_with_their_buttons(self):
         hits = [dict(self.HIT, md5=f"{i:032x}", title="T" * 200, author="A" * 200)
                 for i in range(bot.AA_DISPLAY)]
