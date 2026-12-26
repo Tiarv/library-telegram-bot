@@ -28,6 +28,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -142,7 +143,8 @@ def _refresh_if_stale() -> None:
 def cleanup_downloads() -> None:
     """Delete leftover partial fetches older than DOWNLOADS_MAX_AGE.
     _aa_run_job removes a fetched file once its job ends; one that was
-    killed before that (restart, crash) has no other remover."""
+    killed before that (restart, crash) has no other remover. The same
+    goes for the tool's abandoned .swarmholler-* work directories."""
     try:
         names = os.listdir(DOWNLOADS)
     except OSError:
@@ -152,7 +154,10 @@ def cleanup_downloads() -> None:
         path = os.path.join(DOWNLOADS, name)
         try:
             if os.path.getmtime(path) < cutoff:
-                os.remove(path)
+                if os.path.isdir(path):
+                    shutil.rmtree(path, ignore_errors=True)
+                else:
+                    os.remove(path)
         except OSError:
             pass
 

@@ -228,16 +228,24 @@ class Downloads(unittest.TestCase):
             keep = os.path.join(tmp, "fresh.epub")
             old = os.path.join(tmp, "half-fetched.epub")
             stale = os.path.join(tmp, "control.aria2")
+            dead_dir = os.path.join(tmp, ".swarmholler-killed")
+            live_dir = os.path.join(tmp, ".swarmholler-live")
             for path in (keep, old, stale):
                 open(path, "w").close()
+            for path in (dead_dir, live_dir):
+                os.mkdir(path)
+                open(os.path.join(path, "piece"), "w").close()
             age = time.time() - aa_fallback.DOWNLOADS_MAX_AGE - 3600
-            os.utime(old, (age, age))
-            os.utime(stale, (age, age))
+            for path in (old, stale):
+                os.utime(path, (age, age))
+            os.utime(dead_dir, (age, age))
             with mock.patch.object(aa_fallback, "DOWNLOADS", tmp):
                 aa_fallback.cleanup_downloads()
             self.assertTrue(os.path.exists(keep))
             self.assertFalse(os.path.exists(old))
             self.assertFalse(os.path.exists(stale))
+            self.assertFalse(os.path.exists(dead_dir))  # abandoned tool workdir
+            self.assertTrue(os.path.exists(live_dir))   # a young one stays
 
     def test_a_missing_directory_is_fine(self):
         with mock.patch.object(aa_fallback, "DOWNLOADS", "/nope"):
