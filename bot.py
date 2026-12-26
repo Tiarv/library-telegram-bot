@@ -1578,9 +1578,12 @@ async def aa_worker(application: Application) -> None:
     """Fetch queued Anna's Archive books one at a time, forever."""
     global AA_WAKE
     AA_WAKE = asyncio.Event()
-    # Fill the seeder-count cache once before the first job; fetch()
-    # refreshes it again whenever it goes stale.
+    # Fill the seeder-count cache once before the first job (fetch()
+    # refreshes it again whenever it goes stale), and drop the partial
+    # files of fetches an earlier shutdown killed: a retried job
+    # re-downloads.
     await asyncio.to_thread(aa_fallback.refresh_health)
+    await asyncio.to_thread(aa_fallback.cleanup_downloads)
     while True:
         job = aa_fallback.take()
         if job is None:

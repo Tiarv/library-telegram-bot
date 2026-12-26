@@ -1756,10 +1756,14 @@ class AnnasArchive(unittest.IsolatedAsyncioTestCase):
                                     os.path.join(tmp.name, "jobs.json"))
         patcher.start()
         self.addCleanup(patcher.stop)
-        # aa_worker seeds the seeder cache at startup; never from tests.
-        patcher = mock.patch.object(bot.aa_fallback, "refresh_health")
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        # aa_worker seeds the seeder cache and cleans old partial
+        # downloads at startup; never from tests.
+        for patcher in (
+            mock.patch.object(bot.aa_fallback, "refresh_health"),
+            mock.patch.object(bot.aa_fallback, "cleanup_downloads"),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
 
     def test_config_section(self):
         import configparser

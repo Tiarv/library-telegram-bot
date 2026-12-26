@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -219,6 +220,28 @@ class Health(unittest.TestCase):
         with mock.patch.object(aa_fallback, "refresh_health") as refresh:
             aa_fallback._refresh_if_stale()
             refresh.assert_not_called()
+
+
+class Downloads(unittest.TestCase):
+    def test_only_old_leftovers_are_removed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            keep = os.path.join(tmp, "fresh.epub")
+            old = os.path.join(tmp, "half-fetched.epub")
+            stale = os.path.join(tmp, "control.aria2")
+            for path in (keep, old, stale):
+                open(path, "w").close()
+            age = time.time() - aa_fallback.DOWNLOADS_MAX_AGE - 3600
+            os.utime(old, (age, age))
+            os.utime(stale, (age, age))
+            with mock.patch.object(aa_fallback, "DOWNLOADS", tmp):
+                aa_fallback.cleanup_downloads()
+            self.assertTrue(os.path.exists(keep))
+            self.assertFalse(os.path.exists(old))
+            self.assertFalse(os.path.exists(stale))
+
+    def test_a_missing_directory_is_fine(self):
+        with mock.patch.object(aa_fallback, "DOWNLOADS", "/nope"):
+            aa_fallback.cleanup_downloads()  # must not raise
 
 
 class Queue(unittest.TestCase):

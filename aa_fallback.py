@@ -51,6 +51,10 @@ MAX_JOBS_PER_USER = 3
 
 JOBS_PATH = os.path.join(os.path.dirname(i18n.USER_LANG_PATH), "aa_jobs.json")
 DOWNLOADS = os.path.join(os.path.dirname(i18n.USER_LANG_PATH), "aa-downloads")
+# A fetch killed mid-transfer (a deploy's restart, a crash) leaves its
+# partial file behind; a retried job re-downloads, so anything older
+# than this is garbage. Removed once, at worker start.
+DOWNLOADS_MAX_AGE = 3 * 86400
 
 # Where the seeder scrape lives (refreshed by its authors every 2h) and
 # where its compacted btih → seeders form is cached locally.
@@ -121,6 +125,24 @@ def _refresh_if_stale() -> None:
         age = HEALTH_MAX_AGE + 1
     if age > HEALTH_MAX_AGE:
         refresh_health()
+
+
+def cleanup_downloads() -> None:
+    """Delete leftover partial fetches older than DOWNLOADS_MAX_AGE.
+    _aa_run_job removes a fetched file once its job ends; one that was
+    killed before that (restart, crash) has no other remover."""
+    try:
+        names = os.listdir(DOWNLOADS)
+    except OSError:
+        return
+    cutoff = time.time() - DOWNLOADS_MAX_AGE
+    for name in names:
+        path = os.path.join(DOWNLOADS, name)
+        try:
+            if os.path.getmtime(path) < cutoff:
+                os.remove(path)
+        except OSError:
+            pass
 
 
 def search(query: str) -> list[dict] | None:
