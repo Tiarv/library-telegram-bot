@@ -1902,6 +1902,15 @@ class AnnasArchive(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(bot.aa_fallback.take())  # the crashed job was dropped
             fake_bot.send_document.assert_awaited_once()  # the next one arrived
 
+    async def test_shutdown_cancels_the_worker(self):
+        fake_bot = SimpleNamespace(send_message=mock.AsyncMock(),
+                                   send_document=mock.AsyncMock())
+        task = asyncio.create_task(bot.aa_worker(SimpleNamespace(bot=fake_bot)))
+        with mock.patch.object(bot, "_AA_WORKER_TASK", task):
+            await asyncio.sleep(0.1)  # the worker reaches its event wait
+            await bot.post_shutdown(None)  # must not hang on the waiting task
+        self.assertTrue(task.cancelled())
+
     async def test_aa_command_searches_without_the_ai(self):
         update = fake_update("/aa lem solaris")
         with mock.patch.object(bot.aa_fallback, "SWARMHOLLER_DIR", "/sw"), \

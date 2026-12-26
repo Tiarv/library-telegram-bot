@@ -1542,6 +1542,10 @@ async def ask_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 # Set by the Anna's Archive worker (see aa_worker) so enqueues can wake it.
 AA_WAKE: asyncio.Event | None = None
+# The worker task. Deliberately NOT an application.create_task:
+# Application.stop() awaits those, and the worker would hold every
+# shutdown hostage; post_shutdown cancels it instead.
+_AA_WORKER_TASK: asyncio.Task | None = None
 
 
 def _aa_enqueue(key: tuple[int, int], hit: dict) -> str | None:
@@ -2445,7 +2449,18 @@ async def post_init(application: Application) -> None:
     BOT_USERNAME = me.username
 
     if aa_fallback.SWARMHOLLER_DIR:
-        application.create_task(aa_worker(application))
+        global _AA_WORKER_TASK
+        _AA_WORKER_TASK = asyncio.create_task(aa_worker(application))
+
+
+async def post_shutdown(application: Application) -> None:
+    """Cancel the Anna's Archive worker so shutdown completes: it waits
+    on an event forever (a fetch in flight stays queued, as designed —
+    the next start retries it)."""
+    if _AA_WORKER_TASK is not None:
+        _AA_WORKER_TASK.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await _AA_WORKER_TASK
 
 
 class _Whitelisted(filters.MessageFilter):
@@ -2554,6 +2569,7 @@ def main() -> None:
         # a flood of messages must not spawn unbounded catalog scans either.
         .concurrent_updates(5)
         .post_init(post_init)
+        .post_shutdown(post_shutdown)
     )
     if TELEGRAM_BASE_URL:
         # A local Bot API server uploads a file to Telegram only after it
