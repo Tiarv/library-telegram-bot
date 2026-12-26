@@ -61,7 +61,8 @@ results are forgotten after an hour without use (or a restart), to free their me
 Replies are in English until a user picks another language with `/lang`; the choice
 is kept per user in `user_lang.json` (in systemd's state directory,
 `/var/lib/library-telegram-bot/`, or in `cache/` when run by hand). All texts live in
-`locales/<lang>.json`: a new file there adds a language.
+`locales/<lang>.json`: a new file there adds a language. A partially translated file is
+fine: every text it lacks falls back to English.
 
 
 ## Search index

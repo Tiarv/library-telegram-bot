@@ -2031,6 +2031,23 @@ class Languages(unittest.IsolatedAsyncioTestCase):
         for lang, strings in i18n.STRINGS.items():
             self.assertEqual(shape(strings), shape(i18n.STRINGS["en"]), lang)
 
+    def test_a_partial_locale_falls_back_to_the_default_per_key(self):
+        import i18n
+        with mock.patch.object(i18n, "STRINGS", {
+            # a locale an operator dropped in: one key with a broken
+            # placeholder, one key missing entirely
+            "en": {"greet": "Hello {n}", "only_default": "English only"},
+            "fr": {"greet": "Bonjour {wrong}"},
+        }):
+            token = i18n.LANG.set("fr")
+            try:
+                self.assertEqual(i18n.t("greet", n=3), "Hello 3")
+                self.assertEqual(i18n.t("only_default"), "English only")
+                with self.assertRaises(KeyError):
+                    i18n.t("nowhere")  # a key missing everywhere is a code bug
+            finally:
+                i18n.LANG.reset(token)
+
     def test_a_broken_locale_file_is_named_in_the_error(self):
         import i18n
         with tempfile.TemporaryDirectory() as tmp:

@@ -3,6 +3,11 @@ UI translations: locales/<lang>.json maps message keys to str.format
 templates. The language of the update being handled lives in a context
 variable (set by bot.use_user_language before any handler runs), so t()
 needs no language argument; each user's choice is kept in a JSON file.
+
+A locale an operator adds may lag behind (the README invites new files):
+a key it lacks, or one whose placeholders do not match the call, falls
+back to the default language's text, so a partial translation degrades
+to English instead of erroring on every message.
 """
 from __future__ import annotations
 
@@ -51,7 +56,15 @@ USER_LANG: dict[int, str] = {}
 
 
 def t(key: str, **kwargs) -> str:
-    return STRINGS[LANG.get()][key].format(**kwargs)
+    """The current language's text for `key`, formatted with `kwargs`.
+    A key the locale lacks, or a placeholder mismatch, uses the default
+    language's text instead (see the module docstring); a key missing
+    everywhere is a code bug and still raises."""
+    strings = STRINGS.get(LANG.get()) or STRINGS[DEFAULT_LANG]
+    try:
+        return strings[key].format(**kwargs)
+    except (KeyError, IndexError):
+        return STRINGS[DEFAULT_LANG][key].format(**kwargs)
 
 
 def load_user_langs() -> None:
