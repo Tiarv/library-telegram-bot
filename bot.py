@@ -2464,7 +2464,10 @@ async def post_init(application: Application) -> None:
 async def post_shutdown(application: Application) -> None:
     """Cancel the Anna's Archive worker so shutdown completes: it waits
     on an event forever (a fetch in flight stays queued, as designed —
-    the next start retries it)."""
+    the next start retries it).
+    shortcut: a fetch in flight keeps running in its thread, and the
+    process waits for it at exit up to the unit's stop timeout —
+    cancellation cannot reach a thread."""
     if _AA_WORKER_TASK is not None:
         _AA_WORKER_TASK.cancel()
         with contextlib.suppress(asyncio.CancelledError):
