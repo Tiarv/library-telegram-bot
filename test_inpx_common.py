@@ -234,13 +234,22 @@ class IterInpxLines(unittest.TestCase):
         real_open = zipfile.ZipFile.open
 
         def broken_a(zf, name, *args, **kwargs):
-            if name == "a.inp":
+            if getattr(name, "filename", name) == "a.inp":
                 raise zipfile.BadZipFile("corrupt")
             return real_open(zf, name, *args, **kwargs)
 
         with mock.patch.object(zipfile.ZipFile, "open", broken_a):
             with self.assertRaises(zipfile.BadZipFile):
                 list(ic.iter_inpx_lines(self.inpx))
+
+    def test_duplicate_member_names_yield_each_entry_once(self):
+        # opening by name would serve the last of the duplicates twice
+        dup = os.path.join(os.path.dirname(self.inpx), "dup.inpx")
+        with zipfile.ZipFile(dup, "w") as zf:
+            zf.writestr("a.inp", "first\r\n")
+            zf.writestr("a.inp", "second\r\n")
+        self.assertEqual([line for _, line in ic.iter_inpx_lines(dup)],
+                         ["first\r\n", "second\r\n"])
 
 
 class InpxParsingLimits(unittest.TestCase):

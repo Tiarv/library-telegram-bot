@@ -193,7 +193,7 @@ def iter_inpx_lines(inpx_path: str):
         total = 0
         records = 0
         for zi in members:
-            with zf.open(zi.filename, "r") as f:
+            with zf.open(zi, "r") as f:  # the ZipInfo: a name would open the last of duplicates
                 while True:
                     # readline with a bound, or a member that is one huge
                     # line without a newline would be read whole.
