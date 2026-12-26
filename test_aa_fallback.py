@@ -332,6 +332,17 @@ class Queue(unittest.TestCase):
         self.assertIsNone(aa_fallback.enqueue(self.job()))
         self.assertEqual(aa_fallback.take()["title"], "book")
 
+    def test_a_read_error_propagates_and_never_saves(self):
+        self.assertIsNone(aa_fallback.enqueue(self.job()))
+        with mock.patch.object(aa_fallback, "_load_jobs", side_effect=OSError("EIO")), \
+                mock.patch.object(aa_fallback, "_save_jobs") as save:
+            with self.assertRaises(OSError):
+                aa_fallback.take()
+            with self.assertRaises(OSError):
+                aa_fallback.done(self.job())
+        save.assert_not_called()
+        self.assertEqual(aa_fallback.take()["title"], "book")  # queue intact
+
 
 if __name__ == "__main__":
     unittest.main()

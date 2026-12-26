@@ -1588,25 +1588,32 @@ async def aa_worker(application: Application) -> None:
     # re-downloads.
     await asyncio.to_thread(aa_fallback.refresh_health)
     await asyncio.to_thread(aa_fallback.cleanup_downloads)
-    while True:
-        job = aa_fallback.take()
-        if job is None:
-            await AA_WAKE.wait()
-            AA_WAKE.clear()
-            continue
-        try:
-            await _aa_run_job(application.bot, job)
-        except asyncio.CancelledError:
-            raise  # the job stays queued; the next start retries it
-        except Exception:
-            # Drop the job: one that crashes the worker (the user blocked
-            # the bot, so even the "fetching" note is Forbidden; a damaged
-            # queue entry) would otherwise retry in a hot loop forever and
-            # wedge the queue for everyone.
-            logger.exception("Anna's Archive job crashed; dropping it")
+    try:
+        while True:
+            job = aa_fallback.take()
+            if job is None:
+                await AA_WAKE.wait()
+                AA_WAKE.clear()
+                continue
+            try:
+                await _aa_run_job(application.bot, job)
+            except asyncio.CancelledError:
+                raise  # the job stays queued; the next start retries it
+            except Exception:
+                # Drop the job: one that crashes the worker (the user
+                # blocked the bot, so even the "fetching" note is
+                # Forbidden; a damaged queue entry) would otherwise retry
+                # in a hot loop forever and wedge the queue for everyone.
+                logger.exception("Anna's Archive job crashed; dropping it")
             aa_fallback.done(job)
-        else:
-            aa_fallback.done(job)
+    except asyncio.CancelledError:
+        raise  # a job in flight stays queued; the next start retries it
+    except Exception:
+        # The queue file itself broke (state disk full or failing). The
+        # task is referenced forever, so an escaping exception would die
+        # as "never retrieved" without a line in the journal: stop
+        # loudly instead; a restart resumes with the queue as it was.
+        logger.exception("Anna's Archive worker stopped")
 
 
 async def _aa_run_job(bot, job: dict) -> None:

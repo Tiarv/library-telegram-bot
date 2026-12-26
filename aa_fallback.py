@@ -269,9 +269,11 @@ def _load_jobs() -> list[dict]:
             jobs = json.load(f)["jobs"]
     except FileNotFoundError:
         return []
-    except (OSError, ValueError, KeyError, TypeError) as e:
+    except (ValueError, KeyError, TypeError) as e:
         logger.warning("Cannot read %s (queue starts empty): %s", JOBS_PATH, e)
         return []
+    # A transient OSError (EIO, a full disk) propagates: "empty" here
+    # would make done() save that emptiness and wipe every queued job.
     return [j for j in jobs if isinstance(j, dict)]
 
 

@@ -1902,6 +1902,17 @@ class AnnasArchive(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(bot.aa_fallback.take())  # the crashed job was dropped
             fake_bot.send_document.assert_awaited_once()  # the next one arrived
 
+    async def test_the_worker_stops_loudly_when_the_queue_breaks(self):
+        fake_bot = SimpleNamespace(send_message=mock.AsyncMock(),
+                                   send_document=mock.AsyncMock())
+        with mock.patch.object(bot.aa_fallback, "take", side_effect=OSError("EIO")), \
+                mock.patch.object(bot, "AA_WAKE", None):
+            with self.assertLogs(bot.logger, "ERROR") as logged:
+                worker = asyncio.create_task(bot.aa_worker(SimpleNamespace(bot=fake_bot)))
+                await asyncio.wait_for(worker, 5)  # it stops; it does not hang
+        self.assertTrue(worker.done() and not worker.cancelled())
+        self.assertIn("worker stopped", "".join(logged.output))
+
     async def test_shutdown_cancels_the_worker(self):
         fake_bot = SimpleNamespace(send_message=mock.AsyncMock(),
                                    send_document=mock.AsyncMock())
