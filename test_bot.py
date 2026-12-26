@@ -362,7 +362,7 @@ class Search(unittest.TestCase):
         real_open = zipfile.ZipFile.open
 
         def broken_b(zf, name, *args, **kwargs):
-            if name == "b.inp":
+            if getattr(name, "filename", name) == "b.inp":
                 raise zipfile.BadZipFile("overwritten in place")
             return real_open(zf, name, *args, **kwargs)
 
