@@ -1592,7 +1592,12 @@ async def aa_worker(application: Application) -> None:
         except asyncio.CancelledError:
             raise  # the job stays queued; the next start retries it
         except Exception:
-            logger.exception("Anna's Archive job crashed")
+            # Drop the job: one that crashes the worker (the user blocked
+            # the bot, so even the "fetching" note is Forbidden; a damaged
+            # queue entry) would otherwise retry in a hot loop forever and
+            # wedge the queue for everyone.
+            logger.exception("Anna's Archive job crashed; dropping it")
+            aa_fallback.done(job)
         else:
             aa_fallback.done(job)
 

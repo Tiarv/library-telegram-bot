@@ -14,7 +14,7 @@ import bot
 import i18n
 import inpx_common
 from telegram.constants import ParseMode
-from telegram.error import NetworkError, RetryAfter, TimedOut
+from telegram.error import NetworkError, RetryAfter, TelegramError, TimedOut
 
 from testhelpers import add_book_files
 
@@ -1863,6 +1863,40 @@ class AnnasArchive(unittest.IsolatedAsyncioTestCase):
             self.assertIn("Could not fetch",
                           fake_bot.send_message.await_args_list[-1][0][1])
             fake_bot.send_document.assert_not_awaited()
+
+    async def test_a_crashing_job_is_dropped_and_the_next_one_runs(self):
+        # e.g. the user blocked the bot: every send raises Forbidden, so
+        # the job can never be delivered -- it must not wedge the queue
+        with tempfile.TemporaryDirectory() as tmp:
+            book = os.path.join(tmp, "book.epub")
+            with open(book, "wb") as f:
+                f.write(b"book")
+            sends = []
+
+            async def send_message(chat_id, text):
+                sends.append(text)
+                if len(sends) == 1:
+                    raise TelegramError("Forbidden: bot was blocked by the user")
+
+            fake_bot = SimpleNamespace(send_message=send_message,
+                                       send_document=mock.AsyncMock())
+            with mock.patch.object(bot.aa_fallback, "fetch", return_value=book), \
+                    mock.patch.object(bot, "AA_WAKE", None):
+                bot.aa_fallback.enqueue({**self.HIT, "title": "Blocked pick",
+                                         "chat_id": 1, "user_id": 1})
+                bot.aa_fallback.enqueue({**self.HIT, "md5": "f" * 32,
+                                         "title": "Solaris", "author": "Lem",
+                                         "chat_id": 1, "user_id": 1})
+                worker = asyncio.create_task(
+                    bot.aa_worker(SimpleNamespace(bot=fake_bot)))
+                for _ in range(200):  # until the worker finishes the jobs
+                    if bot.aa_fallback.take() is None:
+                        break
+                    await asyncio.sleep(0.01)
+                worker.cancel()
+                await asyncio.gather(worker, return_exceptions=True)
+            self.assertIsNone(bot.aa_fallback.take())  # the crashed job was dropped
+            fake_bot.send_document.assert_awaited_once()  # the next one arrived
 
     async def test_aa_command_searches_without_the_ai(self):
         update = fake_update("/aa lem solaris")
