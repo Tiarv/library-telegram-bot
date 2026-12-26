@@ -343,6 +343,20 @@ class Queue(unittest.TestCase):
         save.assert_not_called()
         self.assertEqual(aa_fallback.take()["title"], "book")  # queue intact
 
+    def test_user_jobs_and_cancel(self):
+        aa_fallback.enqueue({**self.job(), "title": "a"})
+        aa_fallback.enqueue({**self.job(user=8), "title": "b"})
+        aa_fallback.enqueue({**self.job(), "title": "c"})
+        mine = aa_fallback.user_jobs(7)
+        self.assertEqual([j["title"] for j in mine], ["a", "c"])  # only own, in order
+        # the job being fetched is not listed (it cannot be cancelled)
+        self.assertEqual([j["title"] for j in aa_fallback.user_jobs(7, active=mine[0])],
+                         ["c"])
+        self.assertTrue(aa_fallback.cancel(mine[0]))
+        self.assertFalse(aa_fallback.cancel(mine[0]))  # no longer there
+        self.assertEqual([j["title"] for j in aa_fallback.user_jobs(7)], ["c"])
+        self.assertEqual(aa_fallback.take()["title"], "b")  # other user untouched
+
 
 if __name__ == "__main__":
     unittest.main()

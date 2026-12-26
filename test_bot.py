@@ -1913,6 +1913,47 @@ class AnnasArchive(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(worker.done() and not worker.cancelled())
         self.assertIn("worker stopped", "".join(logged.output))
 
+    async def test_queue_lists_and_cancels_own_requests(self):
+        for title in ("Solaris", "Eden"):
+            bot.aa_fallback.enqueue({**self.HIT, "title": title,
+                                     "chat_id": 1, "user_id": 1})
+        update = fake_update("/queue")
+        with mock.patch.object(bot.aa_fallback, "SWARMHOLLER_DIR", "/sw"):
+            await bot.queue_cmd(update, SimpleNamespace(args=[]))
+        listed = update.effective_message.reply_text.await_args[0][0]
+        self.assertIn("Your queued requests:", listed)
+        self.assertIn("1. Solaris", listed)
+        self.assertIn("2. Eden", listed)
+        self.assertIn("/queue cancel", listed)
+
+        # cancel the first: only the second is left
+        update = fake_update("/queue cancel 1")
+        with mock.patch.object(bot.aa_fallback, "SWARMHOLLER_DIR", "/sw"):
+            await bot.queue_cmd(update, SimpleNamespace(args=["cancel", "1"]))
+        self.assertIn("Cancelled: Solaris",
+                      update.effective_message.reply_text.await_args[0][0])
+        self.assertEqual([j["title"] for j in bot.aa_fallback.user_jobs(1)], ["Eden"])
+
+        # a number the user does not have, and a malformed one
+        for arg in ("3", "abc"):
+            update = fake_update(f"/queue cancel {arg}")
+            with mock.patch.object(bot.aa_fallback, "SWARMHOLLER_DIR", "/sw"):
+                await bot.queue_cmd(update, SimpleNamespace(args=["cancel", arg]))
+            self.assertIn("no request number",
+                          update.effective_message.reply_text.await_args[0][0])
+
+    async def test_queue_hides_the_running_fetch_and_empty_queue(self):
+        update = fake_update("/queue")
+        with mock.patch.object(bot.aa_fallback, "SWARMHOLLER_DIR", "/sw"), \
+                mock.patch.object(bot, "_AA_CURRENT",
+                                  {**self.HIT, "title": "In flight",
+                                   "chat_id": 1, "user_id": 1}):
+            await bot.queue_cmd(update, SimpleNamespace(args=[]))
+        listed = update.effective_message.reply_text.await_args[0][0]
+        self.assertIn("Now fetching: In flight", listed)
+        self.assertIn("Your fetch queue is empty.", listed)
+        self.assertNotIn("1. ", listed)  # the running job is not cancellable
+
     async def test_shutdown_cancels_the_worker(self):
         fake_bot = SimpleNamespace(send_message=mock.AsyncMock(),
                                    send_document=mock.AsyncMock())

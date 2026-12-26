@@ -48,7 +48,7 @@ TRANSFER_TIMEOUT_SECONDS = 600
 RESULTS_PER_QUERY = 25
 # Queue caps: one user may not fill the queue, and nobody may either.
 MAX_JOBS = 20
-MAX_JOBS_PER_USER = 3
+MAX_JOBS_PER_USER = 5
 
 JOBS_PATH = os.path.join(os.path.dirname(i18n.USER_LANG_PATH), "aa_jobs.json")
 DOWNLOADS = os.path.join(os.path.dirname(i18n.USER_LANG_PATH), "aa-downloads")
@@ -297,6 +297,25 @@ def take() -> dict | None:
     """The first queued job, or None. The job stays queued until done()."""
     jobs = _load_jobs()
     return jobs[0] if jobs else None
+
+
+def user_jobs(user_id: int, active: dict | None = None) -> list[dict]:
+    """A user's queued jobs in queue order, for /queue. `active` (the job
+    the worker is fetching right now) is left out: it cannot be cancelled."""
+    return [j for j in _load_jobs()
+            if j.get("user_id") == user_id and j != active]
+
+
+def cancel(job: dict) -> bool:
+    """Remove a queued job the caller picked from user_jobs(); False when
+    it is no longer in the queue (finished or cancelled meanwhile)."""
+    jobs = _load_jobs()
+    try:
+        jobs.remove(job)
+    except ValueError:
+        return False
+    _save_jobs(jobs)
+    return True
 
 
 def done(job: dict) -> None:

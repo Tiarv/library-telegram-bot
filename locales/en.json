@@ -2,7 +2,6 @@
   "lang_name": "English",
   "lang_choose": "Choose the language:",
   "lang_set": "Language: English.",
-
   "cmd_help": "Show help",
   "cmd_find": "Search books by keywords. Space = AND, -word = NOT",
   "cmd_get": "Get a book by its number in the search results",
@@ -13,9 +12,7 @@
   "cmd_aa": "Search Anna's Archive by keywords; results arrive by slow BitTorrent",
   "cmd_invite": "Give another user access to the bot",
   "cmd_lang": "Choose the language",
-
   "help": "/find <words>      Search the catalogs by keywords. Space = AND, -word = NOT\n/get <n> [format]  Get book #n from the search results.\n  Examples:\n    /get 3         – sends the book as is\n    /get 3 epub    – converts the book to EPUB\n  Supported formats include: epub, fb2, pdf, txt, docx, rtf, mobi, azw3\n/info <n>          Show details of book #n from the search results.\n/compare a b       Compare details of books #a and #b from the search results.\n/dump              Full catalog of all books (CSV in zip).\n/ask <request>     AI search by a description in your own words (if set up).\n/aa <words>        Search Anna's Archive by keywords (if set up; the fetch is slow).\n/lang              Choose the language.\n/invite            Give another Telegram user access (contact, id or @username).\n/help              Show this help.\n\n\"{mark}\" in the list: the book was taken off the library's site, but the file is in the archive.\n",
-
   "withdrawn_mark": "withdrawn",
   "continuation": "…continued…\n\n",
   "too_big": "The file is {size}, but Telegram accepts at most {limit} from bots.",
@@ -27,7 +24,6 @@
   "list_range": "Shown here: {first}–{last}.\n",
   "header_matches": "Matches",
   "header_picked": "Picked",
-
   "find_empty_query": "Please provide a search query, e.g.:\n  Азимов Роботы\n  Азимов Роботы epub\n",
   "find_usage": "Usage: /find <keywords>",
   "find_need_positive": "The query needs at least one word without '-'.\nExamples:\n  /find Пелевин\n  /find Пелевин -fb2",
@@ -51,7 +47,6 @@
   "no_access": "Access denied",
   "message_too_old": "The message is too old. Please search again.",
   "results_unavailable": "Search results are unavailable. Please search again.",
-
   "ask_not_configured": "AI search is not set up (no [llm] section in bot.conf).",
   "ask_busy": "Your previous AI request is still running, please wait.",
   "ask_cut": "Note: the model sees only the first {limit} characters of the request; the rest is cut off.",
@@ -64,7 +59,7 @@
   "ask_external": "\n\nExternal sources (not verified):\n",
   "ask_usage": "Describe what you want to find, e.g.:\n  /ask something like Roadside Picnic, but about the sea",
   "ask_stale": "This request is out of date. Search again.",
-  "aa_queued": "Queued {count} book(s) from Anna's Archive. Each is fetched over BitTorrent in the background — I'll send them as they arrive. This can take a long while, or fail if nobody shares the file anymore.",
+  "aa_queued": "Queued {count} book(s) from Anna's Archive. Each is fetched over BitTorrent in the background — I'll send them as they arrive. This can take a long while, or fail if nobody shares the file anymore Watch them with /queue.",
   "aa_queue_full": "The Anna's Archive fetch queue is full — try again later.",
   "aa_not_configured": "Anna's Archive search is not set up (no [annas] section in bot.conf).",
   "aa_usage": "Usage: /aa <words>\nWords are AND-ed, -word excludes; pick a result to fetch it (slow BitTorrent).",
@@ -83,7 +78,6 @@
   "llm_searching_annas": "🔎 Searching Anna's Archive: {queries}",
   "llm_reading": "📖 Reading: {host}",
   "llm_searching_web": "🌐 Searching the web: {query}",
-
   "get_usage": "Usage: /get <number> [format]\nExample:\n  /get 1        – sends the original file\n  /get 1 epub   – converts the first book to EPUB\n  /get 1 pdf    – converts the first book to PDF",
   "get_index_not_number": "The first argument must be a number, e.g. /get 1 epub",
   "get_bad_format": "The format must be a short word of letters and digits, e.g. /get 1 epub",
@@ -101,7 +95,6 @@
   "caption_converted": "found (converted to {fmt})",
   "caption_book": "{prefix}\n(author: {author}, title: {title}, format: {ext})",
   "converted_send_failed": "The book was converted to {fmt}, but could not be sent.",
-
   "info_usage": "Usage: /info <number in the search results>",
   "info_index_not_number": "The first argument must be a number, e.g. /info 1",
   "size_unknown": "unknown (could not extract)",
@@ -115,7 +108,6 @@
   "info_ext": "Detected extension: {value}",
   "info_size": "Actual size: {value}",
   "info_withdrawn": "Taken off the library's site (marked deleted in the catalog), the file is in the archive.",
-
   "compare_usage": "Usage: /compare <number of the first book in the search> <number of the second book in the search>",
   "compare_not_numbers": "Both arguments must be numbers, e.g. /compare 1 2",
   "compare_no_metadata": "No metadata found for these books.",
@@ -125,7 +117,6 @@
   "compare_file": "       File: {value}",
   "compare_no_diff": "No differences found",
   "compare_diff": "Differing fields:",
-
   "export_unavailable": "The catalog export is unavailable right now.\nTry again tomorrow.",
   "export_updating": "The catalog is being updated. Try again in a minute.",
   "export_header": "Sending the catalog in {total} parts.",
@@ -134,12 +125,21 @@
   "export_part_too_big": "Part {idx} ({name}, {size}) is over Telegram's {limit} limit and cannot be sent.",
   "export_caption": "Catalog export – part {idx} of {total}\nSize: {size}",
   "export_part_failed": "Could not send catalog part {idx} ({name}).",
-
   "error_generic": "Something went wrong. Try again.",
   "invite_usage": "Who should get access?\n/invite – pick a contact with the button below\n/invite <user id> – by numeric Telegram id\n/invite @username – access starts when they first write to the bot",
   "invite_full": "The invite list is full. Ask the administrator to grant access in the bot's config.",
   "invite_already": "User {who} already has access.",
   "invite_done": "User {who} now has access. They can send /start to the bot.",
   "invite_handle_done": "Invited {handle}: whoever holds this username gets access the first time they write to the bot (e.g. /start).",
-  "invite_pick": "Pick a contact"
+  "invite_pick": "Pick a contact",
+  "cmd_queue": "Show your Anna's Archive fetch queue; /queue cancel <n> removes a request",
+  "queue_header": "Fetch queue:",
+  "queue_now": "Now fetching: {title}",
+  "queue_yours": "Your queued requests:",
+  "queue_entry": "{n}. {title}",
+  "queue_hint": "Send /queue cancel <n> to remove a request before it starts.",
+  "queue_empty": "Your fetch queue is empty.",
+  "queue_cancelled": "Cancelled: {title}",
+  "queue_no_such": "You have no request number {n}.",
+  "queue_gone": "That request is no longer in the queue."
 }

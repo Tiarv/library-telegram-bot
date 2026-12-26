@@ -28,6 +28,7 @@ Another telegram bot that provides interface to INPX-based libraries
 /dump              the whole catalog as CSV parts
 /ask <request>     LLM search in your own words (if configured)
 /aa <words>        search Anna's Archive by keywords (if configured)
+/queue             your Anna's Archive fetch queue; /queue cancel <n> (if configured)
 /lang              choose the language (English or Russian)
 /invite            give another Telegram user access: pick a contact, or give an id or @username
 ```
@@ -130,10 +131,12 @@ background fetch. And an empty `/find` offers a "Anna's Archive" button next
 to "ask the AI" — also without the AI. `/ask`'s model additionally gets a
 second, lower-priority search over the same archive. The model is never told
 what the source is: the endpoint only sees "an external archive". Picked or
-button-queued books go into one queue (jobs survive restarts, capped per
-user) and are fetched in the background over BitTorrent —
+button-queued books go into one queue (jobs survive restarts, 5 per user,
+20 in total) and are fetched in the background over BitTorrent —
 aria2 downloads only that file's pieces from the containing torrent and the
-result is checked against the catalog MD5. The bot sends each book whenever
+result is checked against the catalog MD5. `/queue` lists a user's requests
+and `/queue cancel <n>` removes one before its transfer starts; the request
+currently being fetched cannot be cancelled. The bot sends each book whenever
 it arrives, or reports why it could not be fetched. This is slow (minutes to
 the transfer timeout) and best-effort: a catalog hit can outlive every seed.
 Live seeder counts come from [ATor](https://project-elyx.github.io/ATor/)'s

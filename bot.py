@@ -1546,6 +1546,9 @@ AA_WAKE: asyncio.Event | None = None
 # Application.stop() awaits those, and the worker would hold every
 # shutdown hostage; post_shutdown cancels it instead.
 _AA_WORKER_TASK: asyncio.Task | None = None
+# The job the worker is fetching right now (see aa_worker): /queue shows
+# it separately because a running transfer can no longer be cancelled.
+_AA_CURRENT: dict | None = None
 
 
 def _aa_enqueue(key: tuple[int, int], hit: dict) -> str | None:
@@ -1595,17 +1598,23 @@ async def aa_worker(application: Application) -> None:
                 await AA_WAKE.wait()
                 AA_WAKE.clear()
                 continue
+            global _AA_CURRENT
+            _AA_CURRENT = job
             try:
-                await _aa_run_job(application.bot, job)
-            except asyncio.CancelledError:
-                raise  # the job stays queued; the next start retries it
-            except Exception:
-                # Drop the job: one that crashes the worker (the user
-                # blocked the bot, so even the "fetching" note is
-                # Forbidden; a damaged queue entry) would otherwise retry
-                # in a hot loop forever and wedge the queue for everyone.
-                logger.exception("Anna's Archive job crashed; dropping it")
-            aa_fallback.done(job)
+                try:
+                    await _aa_run_job(application.bot, job)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    # Drop the job: one that crashes the worker (the user
+                    # blocked the bot, so even the "fetching" note is
+                    # Forbidden; a damaged queue entry) would otherwise
+                    # retry in a hot loop forever and wedge the queue for
+                    # everyone.
+                    logger.exception("Anna's Archive job crashed; dropping it")
+                aa_fallback.done(job)
+            finally:
+                _AA_CURRENT = None
     except asyncio.CancelledError:
         raise  # a job in flight stays queued; the next start retries it
     except Exception:
@@ -1774,6 +1783,53 @@ async def aa_pick_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     if AA_WAKE is not None:
         AA_WAKE.set()
     await message.reply_text(t("aa_queued", count=1))
+
+
+def _queue_title(job: dict) -> str:
+    return (job.get("title") or job.get("md5") or "book")[:80]
+
+
+async def queue_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/queue — the user's Anna's Archive requests; /queue cancel <n>
+    removes one before its transfer starts."""
+    message = update.effective_message
+    if message is None:
+        return
+    if not aa_fallback.SWARMHOLLER_DIR:
+        await message.reply_text(t("aa_not_configured"))
+        return
+    args = list(context.args or [])
+    if args and args[0].lower() == "cancel":
+        await _queue_cancel(message, update.effective_user.id, args[1:])
+        return
+    jobs = aa_fallback.user_jobs(update.effective_user.id, _AA_CURRENT)
+    lines = [t("queue_header")]
+    if _AA_CURRENT is not None:
+        lines.append(t("queue_now", title=_queue_title(_AA_CURRENT)))
+    if not jobs:
+        lines.append(t("queue_empty"))
+    else:
+        lines.append(t("queue_yours"))
+        lines += [t("queue_entry", n=n, title=_queue_title(job))
+                  for n, job in enumerate(jobs, 1)]
+        lines.append(t("queue_hint"))
+    await message.reply_text("\n".join(lines)[:TELEGRAM_MAX_MESSAGE_LEN])
+
+
+async def _queue_cancel(message, user_id: int, args: list[str]) -> None:
+    if not args:
+        await message.reply_text(t("queue_hint"))
+        return
+    index = _parse_index(args[0])
+    jobs = aa_fallback.user_jobs(user_id, _AA_CURRENT)
+    if index is None or not 1 <= index <= len(jobs):
+        await message.reply_text(t("queue_no_such", n=args[0][:20]))
+        return
+    job = jobs[index - 1]
+    if aa_fallback.cancel(job):
+        await message.reply_text(t("queue_cancelled", title=_queue_title(job)))
+    else:
+        await message.reply_text(t("queue_gone"))
 
 
 async def ask_llm_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -2442,6 +2498,7 @@ async def post_init(application: Application) -> None:
         names.append("ask")
     if aa_fallback.SWARMHOLLER_DIR:
         names.append("aa")
+        names.append("queue")
     for lang in i18n.STRINGS:
         token = i18n.LANG.set(lang)
         try:
@@ -2527,6 +2584,9 @@ def add_handlers(application: Application) -> None:
     if aa_fallback.SWARMHOLLER_DIR:
         application.add_handler(
             CommandHandler(["aa", "annas"], aa_cmd, filters=allowed_users_filter)
+        )
+        application.add_handler(
+            CommandHandler("queue", queue_cmd, filters=allowed_users_filter)
         )
         application.add_handler(CallbackQueryHandler(aa_pick_callback, pattern="^aa:"))
         application.add_handler(
