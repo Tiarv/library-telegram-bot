@@ -244,6 +244,56 @@ class Downloads(unittest.TestCase):
             aa_fallback.cleanup_downloads()  # must not raise
 
 
+class Tool(unittest.TestCase):
+    """The swarmholler runner itself, with a real subprocess."""
+
+    def _fake_checkout(self, tmp):
+        """A checkout whose 'swarmholler' is a Python script (the runner
+        executes it with the venv python, or this one)."""
+        path = os.path.join(tmp, "swarmholler")
+        with open(path, "w") as f:
+            f.write(self.script)
+        return path
+
+    def test_output_and_returncode_come_back(self):
+        self.script = ("import sys\n"
+                       "print('out')\n"
+                       "sys.stderr.write('err\\n')\n"
+                       "sys.exit(3)\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            self._fake_checkout(tmp)
+            with mock.patch.object(aa_fallback, "SWARMHOLLER_DIR", tmp):
+                proc = aa_fallback._run_swarmholler([], 30)
+        self.assertEqual((proc.returncode, proc.stdout, proc.stderr),
+                         (3, "out\n", "err\n"))
+
+    def test_a_wedged_run_kills_its_process_group(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # a child that outlives the tool unless its group is killed
+            pidfile = os.path.join(tmp, "child.pid")
+            self.script = ("import subprocess, sys, time\n"
+                           "p = subprocess.Popen(['sleep', '60'])\n"
+                           f"open({pidfile!r}, 'w').write(str(p.pid))\n"
+                           "time.sleep(60)\n")
+            self._fake_checkout(tmp)
+            with mock.patch.object(aa_fallback, "SWARMHOLLER_DIR", tmp):
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    aa_fallback._run_swarmholler([], 1)
+            with open(pidfile) as f:
+                pid = int(f.read())
+        for _ in range(50):  # reaped by init, or at least a zombie
+            try:
+                with open(f"/proc/{pid}/stat") as f:
+                    if f.read().split(") ")[1][0] == "Z":
+                        break
+            except (FileNotFoundError, ProcessLookupError):
+                break
+            time.sleep(0.05)
+        else:
+            os.kill(pid, 9)
+            self.fail("the tool's child survived the timeout")
+
+
 class Queue(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

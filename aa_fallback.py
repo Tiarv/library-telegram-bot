@@ -28,6 +28,7 @@ import json
 import logging
 import os
 import re
+import signal
 import subprocess
 import sys
 import time
@@ -75,13 +76,24 @@ def _python() -> str:
 
 
 def _run_swarmholler(args: list[str], timeout: int) -> subprocess.CompletedProcess:
-    return subprocess.run(
+    # Own process group, like the ebook-convert and unrar runs: a tool
+    # wedged past the timeout is killed whole, its aria2 child with it.
+    p = subprocess.Popen(
         [_python(), "swarmholler", *args],
         cwd=SWARMHOLLER_DIR,
-        capture_output=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         text=True,
-        timeout=timeout,
+        start_new_session=True,
     )
+    try:
+        out, err = p.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(p.pid, signal.SIGKILL)
+        out, err = p.communicate()  # reap what the killed group left in the pipes
+        raise
+    return subprocess.CompletedProcess(p.args, p.returncode, out, err)
 
 
 def _health() -> dict[str, int]:
