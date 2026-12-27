@@ -40,11 +40,13 @@ SEPARATOR = "\x04"
 # Book file extensions, in the order a wrapper's contents are preferred
 # (make_inpx builds its catalogs around the same list). The EXT field of
 # a record can carry one of these for a file that has none on disk, so a
-# LooseContainer lists such a file under each of them.
+# LooseContainer lists such a file under each of them. Last on purpose:
+# htmlz is Calibre's zip'd html, served whole like any other file (the
+# wrapper branch below only ever unwraps rar/zip extensions).
 BOOK_EXTS = ("epub", "pdf", "mobi", "azw", "azw3", "lit", "html", "htm",
              "doc", "docx", "rtf", "fb2", "txt", "pdb", "prc", "lrf",
              "mht", "chm", "djvu", "odt", "rb", "imp", "tpz", "xhtml",
-             "cbr")
+             "cbr", "htmlz")
 
 # A loose-files catalog (make_inpx) keeps the format of an extension-less
 # book in a trailing "(fmt)" tag of its file name; the record's EXT field

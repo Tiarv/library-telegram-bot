@@ -129,6 +129,14 @@ class Records(unittest.TestCase):
             RECORD.replace("\x04fb2\x04", "\x04FB2\x04"), folder_index=12)
         self.assertEqual((rec["ext"], rec["inner_book_name"]), ("FB2", "100.FB2"))
 
+    def test_htmlz_is_a_book_extension(self):
+        # Calibre's zip'd html: a record must resolve like any other
+        # format, not fall through the wrapper branch that only rar/zip
+        # extensions enter.
+        rec = ic.parse_inpx_record(
+            RECORD.replace("\x04fb2\x04", "\x04htmlz\x04"), folder_index=12)
+        self.assertEqual((rec["ext"], rec["inner_book_name"]), ("htmlz", "100.htmlz"))
+
     def test_deleted_flag(self):
         deleted = RECORD.replace("\x040\x04fb2", "\x041\x04fb2")
         self.assertFalse(ic.is_deleted_record(RECORD, 8))
