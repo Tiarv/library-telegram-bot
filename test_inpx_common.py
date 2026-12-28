@@ -137,6 +137,16 @@ class Records(unittest.TestCase):
             RECORD.replace("\x04fb2\x04", "\x04htmlz\x04"), folder_index=12)
         self.assertEqual((rec["ext"], rec["inner_book_name"]), ("htmlz", "100.htmlz"))
 
+    def test_scan_and_kindle_formats_are_books(self):
+        # tif: whole-book scans as single images (how IRC shared them in
+        # 2012-13); azw4/kfx: Amazon print-replica and modern Kindle;
+        # cbz: comic zip, the cbr sibling.
+        for ext in ("tif", "azw4", "kfx", "cbz"):
+            rec = ic.parse_inpx_record(
+                RECORD.replace("\x04fb2\x04", f"\x04{ext}\x04"), folder_index=12)
+            self.assertEqual(
+                (rec["ext"], rec["inner_book_name"]), (ext, "100." + ext), ext)
+
     def test_deleted_flag(self):
         deleted = RECORD.replace("\x040\x04fb2", "\x041\x04fb2")
         self.assertFalse(ic.is_deleted_record(RECORD, 8))
