@@ -23,6 +23,7 @@ Another telegram bot that provides interface to INPX-based libraries
 ```
 /find <words>      search; space = AND, -word = NOT (plain text works too)
 /get <n> [format]  send book n of the last search, converted if a format is given
+/random            send one random book from the catalogs
 /info <n>          all catalog fields of book n
 /compare a b       two books side by side
 /dump              the whole catalog as CSV parts

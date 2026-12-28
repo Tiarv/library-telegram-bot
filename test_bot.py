@@ -2,6 +2,7 @@
 import asyncio
 import json
 import os
+import random
 import subprocess
 import tempfile
 import time
@@ -2295,6 +2296,148 @@ class Invite(unittest.IsolatedAsyncioTestCase):
             reply = update.effective_message.reply_text.await_args
             self.assertIn("already", reply[0][0])
             self.assertIsInstance(reply.kwargs["reply_markup"], bot.ReplyKeyboardRemove)
+
+
+class RandomPick(unittest.TestCase):
+    """The two pickers behind /random: the index path (sendable records
+    only) and the catalog-read fallback for when the index cannot serve."""
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.inpx = os.path.join(self.dir.name, "lib.inpx")
+        self.index = os.path.join(self.dir.name, "search.db")
+        patcher = mock.patch.multiple(
+            bot, INPX_FILES=[self.inpx], SEARCH_INDEX_PATH=self.index
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def write_inpx(self, path, text):
+        with zipfile.ZipFile(path, "w") as zf:
+            zf.writestr("a.inp", text)
+
+    def build_index(self, catalogs):
+        bot.search_index.build(
+            self.index, catalogs, bot.inpx_common.get_inpx_signatures(catalogs)
+        )
+
+    def test_index_pick_is_a_sendable_match(self):
+        self.write_inpx(self.inpx, record("Solaris"))
+        add_book_files(self.inpx)
+        self.build_index([self.inpx])
+        match = bot.search_index.random_record(self.index, [self.inpx])
+        self.assertEqual(
+            (match["title"], match["inpx_path"], match["inner_book_name"]),
+            ("Solaris", self.inpx, "100.fb2"),
+        )
+
+    def test_index_pick_refuses_another_catalog_list(self):
+        self.write_inpx(self.inpx, record("Solaris"))
+        add_book_files(self.inpx)
+        self.build_index([self.inpx])
+        self.assertIsNone(
+            bot.search_index.random_record(self.index, [self.inpx, "other.inpx"])
+        )
+
+    def test_index_pick_never_returns_a_missing_catalogs_record(self):
+        other = os.path.join(self.dir.name, "lib2.inpx")
+        self.write_inpx(self.inpx, record("Solaris"))
+        self.write_inpx(other, record("Eden"))
+        add_book_files(self.inpx)
+        add_book_files(other)
+        catalogs = [self.inpx, other]
+        self.build_index(catalogs)
+        os.remove(other)
+        titles = set()
+        for _ in range(20):
+            match = bot.search_index.random_record(self.index, catalogs)
+            if match:
+                titles.add(match["title"])
+        self.assertEqual(titles, {"Solaris"})
+
+    def test_fallback_pick_skips_deleted_records(self):
+        self.write_inpx(self.inpx, record("Solaris") + record("Gone", deleted="1"))
+        random.seed(7)
+        self.addCleanup(random.seed)
+        for _ in range(12):
+            match = bot._random_match_from_catalogs()
+            self.assertEqual(
+                (match["title"], match["inpx_path"], match["lang"]),
+                ("Solaris", self.inpx, "ru"),
+            )
+
+    def test_fallback_pick_covers_the_live_records(self):
+        self.write_inpx(
+            self.inpx, record("Solaris") + record("Eden") + record("Gone", deleted="1")
+        )
+        random.seed(11)
+        self.addCleanup(random.seed)
+        titles = {bot._random_match_from_catalogs()["title"] for _ in range(30)}
+        self.assertEqual(titles, {"Solaris", "Eden"})
+
+    def test_fallback_returns_none_when_every_record_is_deleted(self):
+        self.write_inpx(self.inpx, record("Gone", deleted="1"))
+        self.assertIsNone(bot._random_match_from_catalogs())
+
+
+class RandomCommand(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.inpx = os.path.join(self.dir.name, "lib.inpx")
+        with zipfile.ZipFile(self.inpx, "w") as zf:
+            zf.writestr("a.inp", record("Solaris") + record("Eden"))
+        patcher = mock.patch.multiple(
+            bot,
+            INPX_FILES=[self.inpx],
+            SEARCH_INDEX_PATH=os.path.join(self.dir.name, "search.db"),
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    async def test_sends_the_picked_book(self):
+        # No index: the pick goes through the catalog fallback.
+        random.seed(3)
+        self.addCleanup(random.seed)
+        with tempfile.TemporaryDirectory() as tmp:
+            book = os.path.join(tmp, "100.fb2")
+            with open(book, "wb") as f:
+                f.write(b"hello book!")
+            sent = {}
+
+            async def reply_document(document, filename, caption):
+                sent["document"], sent["filename"], sent["caption"] = (
+                    document, filename, caption)
+
+            update = fake_update("/random")
+            update.effective_message.reply_document = reply_document
+            with mock.patch.object(
+                bot, "extract_book_for_match", return_value=(book, "100.fb2")
+            ):
+                await bot.random_cmd(update, SimpleNamespace(args=[]))
+        self.assertEqual(sent["document"], b"hello book!")
+        self.assertEqual(sent["filename"], "100.fb2")
+        # Both fixture records are by the same author: the caption names
+        # whichever book the seeded pick drew.
+        self.assertIn("Lem", sent["caption"])
+
+    async def test_reports_failure_when_nothing_can_be_picked(self):
+        with zipfile.ZipFile(self.inpx, "w") as zf:
+            zf.writestr("a.inp", record("Gone", deleted="1"))
+        update = fake_update("/random")
+        await bot.random_cmd(update, SimpleNamespace(args=[]))
+        reply = update.effective_message.reply_text
+        self.assertIn("Could not pick", reply.await_args[0][0])
+
+    async def test_catalog_unavailable_when_every_catalog_is_missing(self):
+        missing = os.path.join(self.dir.name, "nope.inpx")
+        with mock.patch.object(bot, "INPX_FILES", [missing]):
+            update = fake_update("/random")
+            await bot.random_cmd(update, SimpleNamespace(args=[]))
+        self.assertIn(
+            "unavailable", update.effective_message.reply_text.await_args[0][0]
+        )
 
 
 if __name__ == "__main__":

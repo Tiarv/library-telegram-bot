@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import random
 import secrets
 import logging
 import contextlib
@@ -655,6 +656,41 @@ def search_in_inpx_records(pattern: str, max_collect: int = 100, scan: bool = Tr
             failed.append(os.path.basename(inpx_path))
 
     return matches, False, failed
+
+
+def _random_match_from_catalogs() -> dict | None:
+    """One random record read straight from the catalogs, for when the
+    search index cannot serve (not built yet, or from another catalog
+    list). A random catalog is reservoir-sampled: one pass, no counting,
+    uniform over that catalog's live records. Unlike an indexed record
+    this draw carries no on-disk guarantee, so it may still fail at
+    extraction - with the same message /get shows for a missing file."""
+    for _ in range(5):
+        inpx_path = random.choice(INPX_FILES)
+        if not os.path.isfile(inpx_path):
+            continue
+        del_index, folder_index, lang_index = inpx_common.catalog_layout(inpx_path)
+        chosen = None
+        live = 0
+        try:
+            for inner, line in inpx_common.iter_inpx_lines(inpx_path):
+                if inpx_common.is_deleted_record(line, del_index):
+                    continue
+                live += 1
+                if random.randrange(live) == 0:
+                    chosen = (inner, line)
+        except Exception as e:
+            logger.warning("Failed to read INPX file %s: %s", inpx_path, e)
+            continue
+        if chosen is None:
+            continue
+        inner, line = chosen
+        parsed = inpx_common.parse_inpx_record(line, folder_index, inner)
+        if not parsed:
+            continue
+        return {**parsed, "inpx_path": inpx_path, "index_inner_name": inner,
+                "lang": _field_value(parsed["fields"], lang_index)}
+    return None
 
 
 def extract_and_convert_to_format(
@@ -2075,6 +2111,51 @@ async def pickfmt(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         )
 
 
+async def random_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Pick one uniformly random book from the whole catalog and send it."""
+    message = update.effective_message
+    if message is None:
+        return
+
+    # Same availability rule as a search: with every catalog missing
+    # there is nothing to pick from.
+    missing = await asyncio.to_thread(_missing_catalogs)
+    if len(missing) == len(INPX_FILES):
+        await message.reply_text(t("catalog_unavailable"))
+        return
+
+    async with _status_message(message, t("random_status")) as status:
+        # The index is the good path: it only holds records whose file
+        # is on disk, so an indexed pick is sendable. The catalog read
+        # is the fallback for when it cannot serve.
+        match = await asyncio.to_thread(
+            search_index.random_record, SEARCH_INDEX_PATH, INPX_FILES
+        )
+        if match is None:
+            match = await asyncio.to_thread(_random_match_from_catalogs)
+        if match is None:
+            await message.reply_text(t("random_failed"))
+            return
+        try:
+            tmp_book_path, send_name = await asyncio.to_thread(
+                extract_book_for_match, match, TELEGRAM_DOC_LIMIT_BYTES
+            )
+        except BookTooBigError as e:
+            await message.reply_text(_too_big_text(e.size))
+            return
+        if not tmp_book_path:
+            await message.reply_text(t("extract_failed"))
+            return
+        await _send_temp_file(
+            message,
+            tmp_book_path,
+            send_name,
+            build_safe_caption(t("caption_original"), match),
+            t("send_failed"),
+            status=status,
+        )
+
+
 async def info_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """
     /info <n> – show all INPX fields for the n-th result from the last search
@@ -2493,7 +2574,7 @@ async def post_init(application: Application) -> None:
     # Only the "canonical" commands; aliases still work but won't be
     # suggested. Telegram picks the list by the client's language; English
     # is the default for every other one.
-    names = ["help", "find", "get", "info", "compare", "dump", "lang", "invite"]
+    names = ["help", "find", "get", "random", "info", "compare", "dump", "lang", "invite"]
     if LLM_CONFIG is not None:
         names.append("ask")
     if aa_fallback.SWARMHOLLER_DIR:
@@ -2564,6 +2645,9 @@ def add_handlers(application: Application) -> None:
             pickfmt,
             filters=allowed_users_filter,
         )
+    )
+    application.add_handler(
+        CommandHandler(["random", "r"], random_cmd, filters=allowed_users_filter)
     )
     application.add_handler(
         CommandHandler("info", info_cmd, filters=allowed_users_filter)

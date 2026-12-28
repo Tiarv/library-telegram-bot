@@ -367,3 +367,51 @@ def search(
     except (sqlite3.Error, ValueError, KeyError, TypeError) as e:
         logger.warning("Search index %s failed (%s); scanning the catalogs", path, e)
         return None
+
+
+def random_record(path: str, inpx_files: list[str]) -> dict | None:
+    """
+    One uniformly random record from the index, as a match dict shaped
+    like search()'s, or None when the index cannot serve: missing,
+    unreadable or built from another catalog list. The index only holds
+    records whose book file was on disk and readable when it was built,
+    so every pick is sendable the way /get needs. Like search, records
+    of a catalog that has gone missing since are never returned. A draw
+    that no longer parses (a catalog's structure.info changed under the
+    index) is redrawn, up to eight times, not returned.
+    """
+    if not os.path.isfile(path):
+        logger.info("No search index at %s; no random pick from it", path)
+        return None
+    try:
+        con = _connect_ro(path)
+        try:
+            state = _built_from(con)
+            if (not state or state["version"] != INDEX_VERSION
+                    or [e["path"] for e in state["inpx_files"]] != inpx_files):
+                logger.info("Search index is from another catalog list; no random pick")
+                return None
+            sources = {
+                sid: (p, folder) for sid, p, folder in con.execute("SELECT * FROM src")
+                if os.path.isfile(p)
+            }
+            total = con.execute("SELECT COUNT(*) FROM rec").fetchone()[0]
+            if not total:
+                return None
+            for _ in range(8):
+                row = con.execute(
+                    "SELECT src, inner, line FROM rec LIMIT 1 OFFSET abs(random()) % ?",
+                    (total,),
+                ).fetchone()
+                if row is None or row[0] not in sources:
+                    continue
+                parsed = inpx_common.parse_inpx_record(row[2], sources[row[0]][1], row[1])
+                if parsed:
+                    return {**parsed, "inpx_path": sources[row[0]][0],
+                            "index_inner_name": row[1]}
+            return None
+        finally:
+            con.close()
+    except (sqlite3.Error, ValueError, KeyError, TypeError) as e:
+        logger.warning("Search index %s failed (%s); no random pick from it", path, e)
+        return None
